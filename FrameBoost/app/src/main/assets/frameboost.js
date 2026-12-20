@@ -738,6 +738,11 @@
           lines.push(PRESETS[lv[j]].name + ' ' + k + ': 텍스처 ' + r['tex ' + k] + ' / 버퍼 ' + (r['ubo ' + k] !== undefined ? r['ubo ' + k] : '불가' + (net.uboErr ? '(' + net.uboErr + ')' : '')));
         }
         lines.push('선택: ' + (best === 'ubo' ? '버퍼' : '텍스처'));
+        // 화면 그리기 1회 비용(보간 합성 + 화면 출력): 이게 크면 신경망과 무관하게 화면 갱신이 떨어짐
+        var px = new Uint8Array(4), t0 = performance.now(), n = 20;
+        for (var d = 0; d < n; d++) { render(pairs.length ? pairs[0] : null, pairs.length ? (pairs[0].start + pairs[0].end) / 2 : 0); }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        lines.push('화면 그리기 1회 ' + ((performance.now() - t0) / n).toFixed(1) + 'ms (캔버스 ' + canvas.width + 'x' + canvas.height + ')');
         benchText = lines.join('\n'); benchUntil = performance.now() + 30000;
         net.key = [null, null];
         for (var q = 0; q < pairs.length; q++) { var p = pairs[q]; if (p.set >= 0 && !sets[p.set].nn) runNet(p.a, p.b, sets[p.set], p.set, p.start); }
