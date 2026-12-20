@@ -32,16 +32,18 @@
   var BLACK_FRAMES = 30;
   var SCENE_CUT = 45;       // 화면 이동 보정 후에도 평균 차이가 이보다 크면 장면 전환
   var GLOBAL_SEARCH = 10;
-  var NSLOT = 12, NSET = 6, PSIZE = 2.0;
+  var NSLOT = 14, NSET = 10, PSIZE = 2.0;
   var MAX_LATENCY = 160;
+  var LOOK_CAPS = [300, 500, 800]; // 신경망 미리 계산 상한(ms) 선택지
   var TARGETS = [120, 144, 90, 60];
 
   var PRESETS = {
     high:     { name: '고품질', div: 3, nnW: 960 },
     balanced: { name: '균형', div: 4, nnW: 640 },
-    saver:    { name: '절전', div: 6, nnW: 480 }
+    saver:    { name: '절전', div: 6, nnW: 480 },
+    min:      { name: '최저', div: 6, nnW: 320 }
   };
-  var ORDER = ['high', 'balanced', 'saver'];
+  var ORDER = ['high', 'balanced', 'saver', 'min'];
   var LEVELS = [
     { lod: 3, radius: 6, prad: 2, psz: 1.0 },
     { lod: 2, radius: 3, prad: 1, psz: 1.0 },
@@ -56,6 +58,10 @@
   var qualityMode = 'auto', autoLevel = 'balanced', targetFps = 120, fillMode = false, osdOn = true;
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
+  // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
+  var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
+  var audioSync = true, audioState = '';
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
   var slots = [], sets = [], pending = [], pairs = [], lastDistinct = -1;
   var lumaFbo = null, thumbBuf = null;
@@ -84,6 +90,8 @@
     fillMode = getPref('fill') === '1';
     osdOn = getPref('osd') !== '0';
     engineMode = getPref('engine') === 'classic' ? 'classic' : 'nn';
+    lookCap = parseInt(getPref('look'), 10) || 500; if (LOOK_CAPS.indexOf(lookCap) < 0) lookCap = 500;
+    audioSync = getPref('async') !== '0';
   }
 
   // ---------------------------------------------------------------- 셰이더
@@ -376,7 +384,7 @@
     P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
     P.nn = prog(FS_NN);
-    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null;
+    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0;
     if (engineMode === 'nn') initNet();
     P.splat = prog(FS_SPLAT, VS_SPLAT);
     capW = capH = 0;
@@ -578,6 +586,7 @@
     sl.state = 'pending';
     sl.media = media;
     sl.disp = disp;
+    sl.serial = ++serial;
     pending.push(s);
   }
 
@@ -637,12 +646,13 @@
     // 지연(L): 최근 그림 간격 중 가장 긴 것 + 여유. 늘어날 땐 바로, 줄어들 땐 천천히.
     recentDur.push(dur);
     if (recentDur.length > 16) recentDur.shift();
-    var want = Math.min(MAX_LATENCY, Math.max(60, Math.max.apply(null, recentDur) + 30));
+    var cap = net ? (audioOn() ? lookCap : 300) : MAX_LATENCY;
+    var want = Math.min(cap, Math.max(60, Math.max.apply(null, recentDur) + 30 + (net ? nnBoost : 0)));
     latency = want > latency ? want : latency * 0.97 + want * 0.03;
 
     var set = cut ? -1 : freeSet();
     if (!cut && set >= 0 && net) {
-      runNet(a, b, sets[set]);
+      runNet(a, b, sets[set], set);
     } else if (!cut && set >= 0) {
       sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
@@ -693,15 +703,50 @@
     toast('신경망 모드를 쓸 수 없어 기본 엔진으로 동작해요: ' + nnFail);
   }
 
-  function runNet(a, b, st) {
+  /** 신경망 작업을 대기열에 넣는다(실제 계산은 runJobs가 프레임마다 나눠서) */
+  function runNet(a, b, st, setIdx) {
+    st.nn = false;
+    for (var q = jobs.length - 1; q >= 0; q--) if (jobs[q].set === setIdx) jobs.splice(q, 1);
     try {
-      net.load(0, slots[a].tex, capW, capH, false);
-      net.load(1, slots[b].tex, capW, capH, false);
-      net.run(0.5, st.nflow, st.nmask);
-      st.nn = true;
-      if (!nnFence) { nnFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); nnT0 = performance.now(); gl.flush(); }
-    } catch (e) { st.nn = false; netFail(e); }
+      jobs.push({ set: setIdx, st: st, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, 0.5, st.nflow, st.nmask), t0: 0 });
+    } catch (e) { netFail(e); }
   }
+
+  /** 프레임마다: 마감(해당 구간이 화면에 나올 시각)까지 남은 프레임 수에 맞춰 단계를 나눠 실행 */
+  function runJobs(now) {
+    var frameMs = minFrameMs < 1e8 ? minFrameMs : 16.7, budget = 0, k;
+    // 이미 사라진 구간의 작업은 버린다
+    while (jobs.length && !pairUsesSet(jobs[0].set)) jobs.shift();
+    if (!jobs.length) return;
+    var remain = 0;
+    for (k = 0; k < jobs.length; k++) {
+      var J = jobs[k], pr = pairOfSet(J.set);
+      remain += J.job.steps.length - J.job.i;
+      var frames = pr ? Math.max(1, (pr.start - now) / frameMs - 1) : 1;
+      budget = Math.max(budget, Math.ceil(remain / frames));
+    }
+    budget = Math.max(2, Math.min(budget, 80));
+    try {
+      while (budget > 0 && jobs.length) {
+        var j = jobs[0];
+        if (!j.t0) j.t0 = now;
+        j.job.steps[j.job.i++]();
+        budget--;
+        if (j.job.done()) {
+          jobs.shift();
+          j.st.nn = true;
+          nnDone++;
+          var ms = performance.now() - j.t0;
+          nnMs = nnMs ? nnMs * 0.8 + ms * 0.2 : ms;
+          while (jobs.length && !pairUsesSet(jobs[0].set)) jobs.shift();
+        }
+      }
+      gl.flush();
+    } catch (e) { jobs = []; netFail(e); }
+  }
+
+  function pairUsesSet(s) { for (var i = 0; i < pairs.length; i++) if (pairs[i].set === s) return true; return false; }
+  function pairOfSet(s) { for (var i = 0; i < pairs.length; i++) if (pairs[i].set === s) return pairs[i]; return null; }
 
   /** 신경망 처리 시간 측정(기다리지 않고 완료 여부만 확인) */
   function pollNet() {
@@ -830,7 +875,7 @@
       ingest(video.currentTime, now);
     }
     if (capW) pollPending();
-    if (nnFence) pollNet();
+    if (net && jobs.length) runJobs(now);
 
     // 끝난 구간 정리
     while (pairs.length > 1 && pairs[0].end <= now) pairs.shift();
@@ -868,6 +913,12 @@
     if (!interpOn || p.set < 0) { blit(p.a); return; } // 보간 OFF / 장면 전환: 원래 타이밍대로
     var t = (now - p.start) / (p.end - p.start);
     var st = sets[p.set];
+    if (net && st.nflow && !st.nn) {
+      // 신경망 계산이 제때 못 끝남: 원본 그림으로(끊김 없이)
+      if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; }
+      blit(t < 0.5 ? p.a : p.b);
+      return;
+    }
     if (st.nn) {
       gl.useProgram(P.nn);
       bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.nflow); bind(3, st.nmask);
@@ -905,9 +956,18 @@
     rafPerSec = rafCount;
     var hz = minFrameMs < 1e8 ? 1000 / minFrameMs : 60;
     var playingAnim = !video.paused && pairs.length > 0;
-    var nnBusy = net && nnMs > 0 && srcCount > 0 && nnMs * srcCount > 700;
+    // 신경망: 제때 못 끝나면 먼저 미리 계산 여유를 늘리고, 상한에 닿았는데도 못 끝나면 품질을 낮춘다
+    var nnBusy = false;
+    if (net) {
+      var capNow = audioOn() ? lookCap : 300;
+      if (nnMissSec > 0) { if (nnBoost < capNow) nnBoost = Math.min(capNow, nnBoost + 60); else nnBusy = true; }
+      else if (nnBoost > 0) nnBoost = Math.max(0, nnBoost - 5);
+      nnMissSec = 0;
+    }
+    updateAudioDelay();
     if (playingAnim && (rafPerSec < hz * 0.7 || nnBusy)) slowSecs++; else slowSecs = 0;
-    if (playingAnim && rafPerSec >= hz * 0.92 && !(net && nnMs * srcCount > 350)) fastSecs++; else fastSecs = 0;
+    if (playingAnim && rafPerSec >= hz * 0.92 && !(net && (nnBoost > 120 || nnMiss > 0))) fastSecs++; else fastSecs = 0;
+    nnMiss = 0;
     if (coolDown > 0) coolDown--;
     slowHint = false;
     var i = ORDER.indexOf(autoLevel);
@@ -945,7 +1005,7 @@
   // ---------------------------------------------------------------- 조작 화면
 
   var fab = null, panel = null, osdEl = null, subEl = null, backdrop = null;
-  var playBtn = null, interpBtn = null, qualityBtn = null, targetBtn = null, fitBtn = null, osdBtn = null, engineBtn = null;
+  var playBtn = null, interpBtn = null, qualityBtn = null, targetBtn = null, fitBtn = null, osdBtn = null, engineBtn = null, lookBtn = null, audioBtn = null;
   var seekBar = null, timeLabel = null, seeking = false, hideTimer = 0, subTimer = 0, lastSub = '';
 
   var BTN_CSS = 'all:initial;font:15px sans-serif;color:#fff;background:#3a3a3a;border-radius:8px;' +
@@ -1018,6 +1078,16 @@
       if (capW) alloc(capW, capH);
     });
     row2.appendChild(engineBtn);
+    lookBtn = btn('', function () {
+      lookCap = LOOK_CAPS[(LOOK_CAPS.indexOf(lookCap) + 1) % LOOK_CAPS.length];
+      setPref('look', String(lookCap));
+    });
+    row2.appendChild(lookBtn);
+    audioBtn = btn('', function () {
+      audioSync = !audioSync; setPref('async', audioSync ? '1' : '0');
+      if (audioSync) setupAudio(); updateAudioDelay();
+    });
+    row2.appendChild(audioBtn);
     targetBtn = btn('', function () {
       targetFps = TARGETS[(TARGETS.indexOf(targetFps) + 1) % TARGETS.length];
       setPref('target', String(targetFps));
@@ -1050,6 +1120,8 @@
       ? '품질: 자동(' + PRESETS[autoLevel].name + ')' : '품질: ' + PRESETS[qualityMode].name;
     targetBtn.textContent = '목표 ' + targetFps + 'fps';
     engineBtn.textContent = engineMode === 'nn' ? '엔진: 신경망' : '엔진: 기본';
+    lookBtn.textContent = '미리 계산 최대 ' + (lookCap / 1000) + '초';
+    audioBtn.textContent = audioSync ? '소리 맞춤 ON' : '소리 맞춤 OFF';
     fitBtn.textContent = fillMode ? '화면: 채우기' : '화면: 맞춤';
     osdBtn.textContent = osdOn ? '정보 ON' : '정보 OFF';
   }
@@ -1084,7 +1156,9 @@
       '원본 ' + srcCount + 'fps -> 출력 ' + outCount + 'fps (보간 ' + interpCount + ')\n' +
       '화면 갱신 ' + rafPerSec + '/' + Math.round(hz || 0) + 'Hz | 목표 ' + targetFps + 'fps\n' +
       '품질 ' + q + ' | 지연 ' + Math.round(latency) + 'ms\n' +
-      (net ? '엔진 신경망 ' + nnW + 'x' + nnH + ' | 쌍당 ' + Math.round(nnMs) + 'ms\n' : '엔진 기본' + (nnFail ? '(' + nnFail + ')' : '') + '\n') +
+      (net ? '엔진 신경망 ' + nnW + 'x' + nnH + ' | 쌍 완료 ' + Math.round(nnMs) + 'ms | 대기 ' + jobs.length + '\n' +
+        '미리 계산 +' + Math.round(nnBoost) + 'ms | 소리 ' + (audioOn() ? '맞춤 ' + Math.round(latency) + 'ms' : (audioState || '그대로')) + '\n'
+        : '엔진 기본' + (nnFail ? '(' + nnFail + ')' : '') + '\n') +
       '장면전환 ' + cutTotal + (capW ? ' | 영상 ' + capW + 'x' + capH : '') +
       (slowHint ? '\n화면 갱신이 밀려요. 품질을 낮춰 보세요.' : '');
     osdEl.style.display = 'block';
@@ -1242,7 +1316,60 @@
 
   // ---------------------------------------------------------------- 시작 / 종료
 
-  function onSeeked() { if (gl) resetTimeline(); }
+  function onSeeked() { if (gl) resetTimeline(); jobs = []; }
+
+  // ---------------------------------------------------------------- 소리 지연(웹 오디오)
+
+  /** 다른 서버의 영상(접근 허용 없음)은 웹 오디오로 돌리면 소리가 사라지므로 쓰지 않는다 */
+  function audioAllowed(v) {
+    var src = v.currentSrc || v.src || '';
+    if (!src || src.indexOf('blob:') === 0 || src.indexOf('data:') === 0) return true;
+    try { if (new URL(src, location.href).origin === location.origin) return true; } catch (e) { return false; }
+    return v.crossOrigin === 'anonymous' || v.crossOrigin === 'use-credentials';
+  }
+
+  function setupAudio() {
+    if (!audioSync || !video || video.__fbAudio) return;
+    if (!audioAllowed(video)) { audioState = '맞춤 불가(다른 서버 영상)'; return; }
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { audioState = '맞춤 불가'; return; }
+    var ctx = new AC();
+    var connect = function () {
+      if (video.__fbAudio || ctx.state !== 'running') return;
+      try {
+        var src = ctx.createMediaElementSource(video), dl = ctx.createDelay(1.5);
+        src.connect(dl); dl.connect(ctx.destination);
+        video.__fbAudio = { ctx: ctx, delay: dl };
+        audioState = '';
+        updateAudioDelay();
+      } catch (e) { audioState = '맞춤 불가'; }
+    };
+    if (ctx.state === 'running') connect();
+    else {
+      audioState = '화면을 한 번 누르면 맞춤';
+      ctx.resume().then(connect, function () {});
+      var once = function () { ctx.resume().then(connect, function () {}); };
+      document.addEventListener('pointerdown', once, { once: true, capture: true });
+    }
+  }
+
+  function audioOn() { return audioSync && video && video.__fbAudio && running; }
+
+  /** 소리 지연 = 화면 지연(latency). 꺼져 있거나 종료되면 0 */
+  function updateAudioDelay() {
+    var A = video && video.__fbAudio;
+    if (!A) return;
+    var d = audioOn() && interpOn ? latency / 1000 : 0;
+    try { A.delay.delayTime.setTargetAtTime(d, A.ctx.currentTime, 0.15); } catch (e) {}
+  }
+
+  function onContextLost(e) {
+    e.preventDefault();
+    // GPU가 초기화됨: 잠시 뒤 처음부터 다시 시작
+    var v = video;
+    toast('GPU가 초기화되어 다시 시작해요');
+    setTimeout(function () { FB.stop(); if (v) setTimeout(function () { FB.start(); }, 300); }, 0);
+  }
 
   FB.start = function (fromParent) {
     if (running || childActive) return;
@@ -1263,6 +1390,7 @@
     loadPrefs();
     canvas = document.createElement('canvas');
     canvas.addEventListener('click', function () { if (panel) togglePanel(); });
+    canvas.addEventListener('webglcontextlost', onContextLost);
     placeCanvas();
     try {
       initGl();
@@ -1288,6 +1416,8 @@
     raf = requestAnimationFrame(loop);
     updateOsd(0);
     togglePanel();
+    jobs = []; nnBoost = net ? 100 : 0; nnMiss = nnMissSec = 0;
+    setupAudio();
   };
 
   FB.stop = function () {
@@ -1296,6 +1426,8 @@
     if (!wasRunning) { if (isTop) setMode(false); return; }
     if (!isTop) window.parent.postMessage({ __fb: 'collapse' }, '*');
     running = false;
+    jobs = [];
+    updateAudioDelay();
     cancelAnimationFrame(raf);
     if (video && vfc && video.cancelVideoFrameCallback) { try { video.cancelVideoFrameCallback(vfc); } catch (e) {} }
     if (video) {
@@ -1308,6 +1440,7 @@
     clearInterval(subTimer);
     if (gl) {
       var ext = gl.getExtension('WEBGL_lose_context');
+      if (canvas) canvas.removeEventListener('webglcontextlost', onContextLost);
       if (ext) ext.loseContext();
     }
     [canvas, fab, panel, osdEl, subEl, backdrop].forEach(function (e) {
@@ -1363,7 +1496,7 @@
       }
       var gm = globalMotion(slots[0].thumb, slots[1].thumb);
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
-      if (net) { runNet(0, 1, sets[0]); return { gx: gm[0], gy: gm[1], resid: gm[2], cut: false }; }
+      if (net) { net.runAll(slots[0].tex, slots[1].tex, 0.5, sets[0].nflow, sets[0].nmask); sets[0].nn = true; return { gx: gm[0], gy: gm[1], resid: gm[2], cut: false }; }
       sets[0].nn = false;
       computeFlow(0, 1, sets[0].abFbo, gs);
       computeFlow(1, 0, sets[0].baFbo, [-gs[0], -gs[1]]);

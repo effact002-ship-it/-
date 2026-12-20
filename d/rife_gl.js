@@ -1,14 +1,16 @@
 /*
  * RIFE 4.16 lite 신경망을 WebGL2 셰이더로 직접 실행 (프레임 보간용 움직임 추정)
  *
- * 입력: 두 그림(같은 크기 텍스처), 시점 t
- * 출력: 신경망 해상도의 움직임 텍스처 flow(RGBA16F: 중간->A x,y / 중간->B x,y, 단위=신경망 픽셀)
+ * 입력: 두 그림(텍스처), 출력: 신경망 해상도의 움직임 flow(RGBA16F: 중간->A x,y / 중간->B x,y, 단위=신경망 픽셀)
  *       섞는 비율 mask(RGBA16F .r, 시그모이드 전 값)
  * 구조(ONNX에서 확인): encode(3->16 s2, 16, 16, convT->4) / block0~3(배율 8,4,2,1; 채널 128,96,64,48)
  *   block 입력 = [A, B, fA, fB, t] (block0) / [A', B', fA', fB', t, mask, flow/s] (뒤 블록, '는 움직임으로 당긴 것)
  *   conv0: s2 두 번 -> 잔차 합성곱 8개 -> convT(->24) -> 픽셀셔플(6) -> 확대 -> 움직임 누적
- * 텐서: TEXTURE_2D_ARRAY RGBA16F (채널 4개씩 한 층)
+ *
+ * 텐서 배치: 채널 4개 묶음(그룹)을 한 장의 2D 텍스처에 바둑판처럼 늘어놓는다(아틀라스).
+ *   합성곱 한 층 = 그리기 1번(모바일 GPU는 그리기 대상 전환 비용이 커서 층마다 1번이 중요).
  * 가중치: RGBA16F 2D 텍스처(가로 4096), 출력 4채널 x 입력 4채널 = 텍셀 4개(mat4)
+ * 실행: job()이 작은 단계 목록을 돌려주고, 엔진이 화면 프레임마다 몇 단계씩 실행한다(GPU 몰림 방지).
  */
 (function () {
   'use strict';
@@ -18,63 +20,71 @@
     'void main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n';
 
   var HDR = '#version 300 es\n' +
-    'precision highp float; precision highp int; precision highp sampler2D; precision highp sampler2DArray;\n';
+    'precision highp float; precision highp int; precision highp sampler2D;\n' +
+    // 아틀라스에서 그룹 g의 (x,y) 읽기. d = (가로, 세로, 열 수)
+    'vec4 at(sampler2D T, ivec3 d, int g, ivec2 p){ return texelFetch(T, ivec2((g % d.z) * d.x + p.x, (g / d.z) * d.y + p.y), 0); }\n';
 
   var WT = 'uniform sampler2D Wt;\n' +
     'vec4 wt(int L){ return texelFetch(Wt, ivec2(L & 4095, L >> 12), 0); }\n' +
     'mat4 wm(int L){ return mat4(wt(L), wt(L + 1), wt(L + 2), wt(L + 3)); }\n';
 
+  // 출력 아틀라스의 내 위치 -> (그룹, 그룹 안 좌표)
+  var OUTPOS = 'uniform ivec3 yd; uniform int nOg;\n' +
+    'bool outPos(out int og, out ivec2 op){ ivec2 fc = ivec2(gl_FragCoord.xy); ivec2 gp = fc / yd.xy; og = gp.y * yd.z + gp.x; op = fc - gp * yd.xy; return og < nOg; }\n';
+
   // 3x3 합성곱(패딩 1), stride 1/2, 편향, 잔차(선택), LeakyReLU 0.2(선택)
-  var FS_CONV = HDR + WT +
-    'uniform sampler2DArray X; uniform sampler2DArray Res;\n' +
-    'uniform ivec2 inSize; uniform int nIg; uniform int stride; uniform int wBase; uniform int bBase; uniform int og; uniform int act; uniform int useRes;\n' +
+  var FS_CONV = HDR + WT + OUTPOS +
+    'uniform sampler2D X; uniform sampler2D Res; uniform ivec3 xd;\n' +
+    'uniform int nIg; uniform int stride; uniform int wBase; uniform int bBase; uniform int act; uniform int useRes;\n' +
     'out vec4 o;\n' +
     'void main(){\n' +
-    '  ivec2 op = ivec2(gl_FragCoord.xy);\n' +
+    '  int og; ivec2 op; if (!outPos(og, op)) { o = vec4(0.0); return; }\n' +
     '  vec4 acc = wt(bBase + og);\n' +
     '  ivec2 ip0 = op * stride - 1;\n' +
     '  for (int ig = 0; ig < nIg; ig++) {\n' +
     '    int wl = wBase + (og * nIg + ig) * 36;\n' +
+    '    ivec2 base = ivec2((ig % xd.z) * xd.x, (ig / xd.z) * xd.y);\n' +
     '    for (int k = 0; k < 9; k++) {\n' +
     '      ivec2 ip = ip0 + ivec2(k % 3, k / 3);\n' +
-    '      if (ip.x >= 0 && ip.y >= 0 && ip.x < inSize.x && ip.y < inSize.y)\n' +
-    '        acc += texelFetch(X, ivec3(ip, ig), 0) * wm(wl + k * 4);\n' +
+    '      if (ip.x >= 0 && ip.y >= 0 && ip.x < xd.x && ip.y < xd.y)\n' +
+    '        acc += texelFetch(X, base + ip, 0) * wm(wl + k * 4);\n' +
     '    }\n' +
     '  }\n' +
-    '  if (useRes == 1) acc += texelFetch(Res, ivec3(op, og), 0);\n' +
+    '  if (useRes == 1) acc += at(Res, yd, og, op);\n' +
     '  if (act == 1) acc = max(acc, 0.2 * acc);\n' +
     '  o = acc;\n' +
     '}\n';
 
   // 4x4 전치 합성곱 stride 2, 패딩 1 (출력 = 입력 x2)
-  var FS_CONVT = HDR + WT +
-    'uniform sampler2DArray X;\n' +
-    'uniform ivec2 inSize; uniform int nIg; uniform int wBase; uniform int bBase; uniform int og;\n' +
+  var FS_CONVT = HDR + WT + OUTPOS +
+    'uniform sampler2D X; uniform ivec3 xd;\n' +
+    'uniform int nIg; uniform int wBase; uniform int bBase;\n' +
     'out vec4 o;\n' +
     'void main(){\n' +
-    '  ivec2 op = ivec2(gl_FragCoord.xy);\n' +
+    '  int og; ivec2 op; if (!outPos(og, op)) { o = vec4(0.0); return; }\n' +
     '  vec4 acc = wt(bBase + og);\n' +
     '  int ky0 = (op.y + 1) & 1, kx0 = (op.x + 1) & 1;\n' +
     '  for (int ig = 0; ig < nIg; ig++) {\n' +
     '    int wl = wBase + (og * nIg + ig) * 64;\n' +
+    '    ivec2 base = ivec2((ig % xd.z) * xd.x, (ig / xd.z) * xd.y);\n' +
     '    for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {\n' +
     '      int ky = ky0 + 2 * a, kx = kx0 + 2 * b;\n' +
     '      ivec2 ip = ivec2((op.x + 1 - kx) / 2, (op.y + 1 - ky) / 2);\n' +
-    '      if (ip.x >= 0 && ip.y >= 0 && ip.x < inSize.x && ip.y < inSize.y)\n' +
-    '        acc += texelFetch(X, ivec3(ip, ig), 0) * wm(wl + (ky * 4 + kx) * 4);\n' +
+    '      if (ip.x >= 0 && ip.y >= 0 && ip.x < xd.x && ip.y < xd.y)\n' +
+    '        acc += texelFetch(X, base + ip, 0) * wm(wl + (ky * 4 + kx) * 4);\n' +
     '    }\n' +
     '  }\n' +
     '  o = acc;\n' +
     '}\n';
 
-  // 블록 입력 만들기(+ 1/s 축소, PyTorch bilinear align_corners=False 와 같은 방식)
-  var FS_ASM = HDR +
-    'uniform sampler2DArray IA; uniform sampler2DArray IB; uniform sampler2DArray FA; uniform sampler2DArray FB;\n' +
+  // 블록 입력 만들기(+ 1/s 축소, PyTorch bilinear align_corners=False 와 같은 방식). 출력 그룹 5개.
+  var FS_ASM = HDR + OUTPOS +
+    'uniform sampler2D IA; uniform sampler2D IB; uniform sampler2D FA; uniform sampler2D FB;\n' +
     'uniform sampler2D FL; uniform sampler2D MK;\n' +
-    'uniform ivec2 netSize; uniform int s; uniform int layer; uniform int first; uniform float t;\n' +
+    'uniform ivec2 netSize; uniform int s; uniform int first; uniform float t;\n' +
     'out vec4 o;\n' +
-    'vec4 smp(sampler2DArray T, vec2 p){ return texture(T, vec3((p + 0.5) / vec2(netSize), 0.0)); }\n' +
-    'vec4 val(ivec2 q){\n' +
+    'vec4 smp(sampler2D T, vec2 p){ return texture(T, (p + 0.5) / vec2(netSize)); }\n' +
+    'vec4 val(ivec2 q, int layer){\n' +
     '  vec2 p = vec2(q);\n' +
     '  vec4 f = first == 1 ? vec4(0.0) : texelFetch(FL, q, 0);\n' +
     '  vec2 pa = p + f.xy, pb = p + f.zw;\n' +
@@ -85,21 +95,21 @@
     '  return f / float(s);\n' +
     '}\n' +
     'void main(){\n' +
-    '  ivec2 o2 = ivec2(gl_FragCoord.xy);\n' +
-    '  if (s == 1) { o = val(o2); return; }\n' +
+    '  int g; ivec2 o2; if (!outPos(g, o2)) { o = vec4(0.0); return; }\n' +
+    '  if (s == 1) { o = val(o2, g); return; }\n' +
     '  vec2 src = max((vec2(o2) + 0.5) * float(s) - 0.5, vec2(0.0));\n' +
     '  ivec2 i0 = ivec2(floor(src)); vec2 fr = src - vec2(i0);\n' +
     '  ivec2 i1 = min(i0 + 1, netSize - 1);\n' +
-    '  o = mix(mix(val(i0), val(ivec2(i1.x, i0.y)), fr.x), mix(val(ivec2(i0.x, i1.y)), val(i1), fr.x), fr.y);\n' +
+    '  o = mix(mix(val(i0, g), val(ivec2(i1.x, i0.y), g), fr.x), mix(val(ivec2(i0.x, i1.y), g), val(i1, g), fr.x), fr.y);\n' +
     '}\n';
 
   // convT 출력(24ch, 넷/2s) -> 픽셀셔플(6ch, 넷/s) -> s배 확대 -> 움직임 누적, 섞는 비율
   var FS_POST = HDR +
-    'uniform sampler2DArray CT; uniform sampler2D FL;\n' +
+    'uniform sampler2D CT; uniform ivec3 cd; uniform sampler2D FL;\n' +
     'uniform ivec2 netSize; uniform ivec2 lowSize; uniform int s; uniform int first;\n' +
     'layout(location = 0) out vec4 oFlow; layout(location = 1) out vec4 oMask;\n' +
-    'vec4 ch(int c, ivec2 Y){ int k = c * 4 + (Y.y & 1) * 2 + (Y.x & 1); return vec4(texelFetch(CT, ivec3(Y >> 1, k >> 2), 0)[k & 3]); }\n' +
-    'void ps(ivec2 Y, out vec4 f, out float m){ f = vec4(ch(0, Y).x, ch(1, Y).x, ch(2, Y).x, ch(3, Y).x); m = ch(4, Y).x; }\n' +
+    'float ch(int c, ivec2 Y){ int k = c * 4 + (Y.y & 1) * 2 + (Y.x & 1); return at(CT, cd, k >> 2, Y >> 1)[k & 3]; }\n' +
+    'void ps(ivec2 Y, out vec4 f, out float m){ f = vec4(ch(0, Y), ch(1, Y), ch(2, Y), ch(3, Y)); m = ch(4, Y); }\n' +
     'void main(){\n' +
     '  ivec2 p = ivec2(gl_FragCoord.xy);\n' +
     '  vec4 f; float m;\n' +
@@ -117,20 +127,19 @@
     '  oMask = vec4(m, 0.0, 0.0, 1.0);\n' +
     '}\n';
 
-  // 원본 텍스처(2D) -> 신경망 해상도 그림(배열 1층), 2x2 평균으로 축소
-  var FS_PRE = HDR +
-    'uniform sampler2D S; uniform vec2 netSize; uniform vec2 srcTexel; uniform int flipY;\n' +
+  // 원본 텍스처(2D) -> 신경망 해상도 그림, 2x2 평균으로 축소
+  var FS_PRE = '#version 300 es\n' +
+    'precision highp float;\n' +
+    'uniform sampler2D S; uniform vec2 netSize;\n' +
     'out vec4 o;\n' +
     'void main(){\n' +
-    '  vec2 uv = gl_FragCoord.xy / netSize; if (flipY == 1) uv.y = 1.0 - uv.y;\n' +
-    '  vec2 d = 0.25 / netSize; d = max(d, vec2(0.0));\n' +
+    '  vec2 uv = gl_FragCoord.xy / netSize, d = 0.25 / netSize;\n' +
     '  vec3 c = texture(S, uv + vec2(-d.x, -d.y)).rgb + texture(S, uv + vec2(d.x, -d.y)).rgb + texture(S, uv + vec2(-d.x, d.y)).rgb + texture(S, uv + vec2(d.x, d.y)).rgb;\n' +
     '  o = vec4(c * 0.25, 0.0);\n' +
     '}\n';
 
   function Net(gl, layersJson, weightsU16) {
     this.gl = gl;
-    var self = this;
     function sh(type, src) {
       var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('RIFE 셰이더: ' + gl.getShaderInfoLog(s));
@@ -146,12 +155,13 @@
     }
     this.P = { conv: prog(FS_CONV), convt: prog(FS_CONVT), asm: prog(FS_ASM), post: prog(FS_POST), pre: prog(FS_PRE) };
     this.fbo = gl.createFramebuffer();
-    this.vao = gl.createVertexArray();
+    this.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.packWeights(layersJson, weightsU16);
     this.size = null;
+    this.key = [null, null];
   }
 
-  Net.prototype.U = function (p, n) { var gl = this.gl; if (!(n in p.u)) p.u[n] = gl.getUniformLocation(p, n); return p.u[n]; };
+  Net.prototype.U = function (p, n) { if (!(n in p.u)) p.u[n] = this.gl.getUniformLocation(p, n); return p.u[n]; };
 
   // ONNX 순서 가중치(float16) -> mat4 텍셀 배치
   Net.prototype.packWeights = function (meta, w) {
@@ -191,47 +201,46 @@
     for (i = 0; i < info.length; i++) this.L[info[i].name] = info[i];
   };
 
-  Net.prototype.arr = function (w, h, layers, filter) {
-    var gl = this.gl, t = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA16F, w, h, layers);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, filter || gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, filter || gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    return { tex: t, w: w, h: h, n: layers };
-  };
-  Net.prototype.tex2 = function (w, h) {
+  Net.prototype.tex2 = function (w, h, filter) {
     var gl = this.gl, t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, w, h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter || gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter || gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return t;
   };
 
+  /** 채널 c개 텐서(아틀라스) */
+  Net.prototype.tensor = function (w, h, c, filter) {
+    var G = Math.ceil(c / 4), cols = Math.max(1, Math.min(G, Math.ceil(Math.sqrt(G * h / w))));
+    while (cols * w > this.maxTex && cols > 1) cols--;
+    var rows = Math.ceil(G / cols);
+    return { tex: this.tex2(w * cols, h * rows, filter), w: w, h: h, G: G, cols: cols, W: w * cols, H: h * rows };
+  };
+
   /** 신경망 해상도 설정(가로, 세로는 32의 배수) */
   Net.prototype.setSize = function (w, h) {
     if (this.size && this.size[0] === w && this.size[1] === h) return;
-    var gl = this.gl;
     this.free();
     this.size = [w, h];
-    var LIN = gl.LINEAR;
-    this.img = [this.arr(w, h, 1, LIN), this.arr(w, h, 1, LIN)];
-    this.feat = [this.arr(w, h, 1, LIN), this.arr(w, h, 1, LIN)];
-    this.e1 = this.arr(w >> 1, h >> 1, 4); this.e2 = this.arr(w >> 1, h >> 1, 4);
-    this.flow = [this.tex2(w, h), this.tex2(w, h)];
-    this.mask = [this.tex2(w, h), this.tex2(w, h)];
+    var gl = this.gl, LIN = gl.LINEAR;
+    this.img = [this.tensor(w, h, 3, LIN), this.tensor(w, h, 3, LIN)];
+    this.feat = [this.tensor(w, h, 4, LIN), this.tensor(w, h, 4, LIN)];
+    this.e1 = this.tensor(w >> 1, h >> 1, 16); this.e2 = this.tensor(w >> 1, h >> 1, 16);
+    this.flow = [this.tex2(w, h, LIN), this.tex2(w, h, LIN)];
+    this.mask = [this.tex2(w, h, LIN), this.tex2(w, h, LIN)];
     this.blocks = [];
     var CH = [128, 96, 64, 48], S = [8, 4, 2, 1];
     for (var b = 0; b < 4; b++) {
       var s = S[b], lw = w / s, lh = h / s, c = CH[b];
       this.blocks.push({ s: s, c: c, lw: lw, lh: lh,
-        x: this.arr(lw, lh, 5), h1: this.arr(lw >> 1, lh >> 1, c / 8), r0: this.arr(lw >> 2, lh >> 2, c / 4), r1: this.arr(lw >> 2, lh >> 2, c / 4),
-        ct: this.arr(lw >> 1, lh >> 1, 6) });
+        x: this.tensor(lw, lh, 20), h1: this.tensor(lw >> 1, lh >> 1, c / 2),
+        r0: this.tensor(lw >> 2, lh >> 2, c), r1: this.tensor(lw >> 2, lh >> 2, c),
+        ct: this.tensor(lw >> 1, lh >> 1, 24) });
     }
+    this.key = [null, null];
   };
 
   Net.prototype.free = function () {
@@ -243,98 +252,130 @@
     this.size = null;
   };
 
-  Net.prototype.target = function (tensor, layer, w, h) {
+  Net.prototype.target = function (tex, w, h) {
     var gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-    gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tensor.tex, 0, layer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
     gl.viewport(0, 0, w, h);
   };
-  Net.prototype.bindA = function (unit, tensor) { var gl = this.gl; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D_ARRAY, tensor.tex); };
-  Net.prototype.bind2 = function (unit, t) { var gl = this.gl; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); };
+  Net.prototype.bind = function (unit, t) { var gl = this.gl; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); };
   Net.prototype.draw = function () { this.gl.drawArrays(this.gl.TRIANGLES, 0, 3); };
+  Net.prototype.dims = function (p, name, T) { this.gl.uniform3i(this.U(p, name), T.w, T.h, T.cols); };
 
   Net.prototype.conv = function (name, X, Y, act, Res) {
     var gl = this.gl, I = this.L[name], p = I.isT ? this.P.convt : this.P.conv, U = this.U.bind(this, p);
     gl.useProgram(p);
-    this.bind2(0, this.wTex); gl.uniform1i(U('Wt'), 0);
-    this.bindA(1, X); gl.uniform1i(U('X'), 1);
-    if (!I.isT) { this.bindA(2, Res || X); gl.uniform1i(U('Res'), 2); gl.uniform1i(U('stride'), I.stride); gl.uniform1i(U('act'), act ? 1 : 0); gl.uniform1i(U('useRes'), Res ? 1 : 0); }
-    gl.uniform2i(U('inSize'), X.w, X.h);
+    this.target(Y.tex, Y.W, Y.H);
+    this.bind(0, this.wTex); gl.uniform1i(U('Wt'), 0);
+    this.bind(1, X.tex); gl.uniform1i(U('X'), 1);
+    if (!I.isT) {
+      this.bind(2, Res ? Res.tex : X.tex); gl.uniform1i(U('Res'), 2);
+      gl.uniform1i(U('stride'), I.stride); gl.uniform1i(U('act'), act ? 1 : 0); gl.uniform1i(U('useRes'), Res ? 1 : 0);
+    }
+    this.dims(p, 'xd', X); this.dims(p, 'yd', Y);
+    gl.uniform1i(U('nOg'), I.nOg);
     gl.uniform1i(U('nIg'), I.nIg);
     gl.uniform1i(U('wBase'), I.wBase);
     gl.uniform1i(U('bBase'), I.bBase);
-    for (var og = 0; og < I.nOg; og++) {
-      this.target(Y, og, Y.w, Y.h);
-      gl.uniform1i(U('og'), og);
-      this.draw();
-    }
-  };
-
-  /** 원본 2D 텍스처를 신경망 입력 그림으로(k = 0: A, 1: B) */
-  Net.prototype.load = function (k, srcTex, srcW, srcH, flipY) {
-    var gl = this.gl, p = this.P.pre, U = this.U.bind(this, p);
-    gl.useProgram(p);
-    this.target(this.img[k], 0, this.size[0], this.size[1]);
-    this.bind2(0, srcTex); gl.uniform1i(U('S'), 0);
-    gl.uniform2f(U('netSize'), this.size[0], this.size[1]);
-    gl.uniform2f(U('srcTexel'), 1 / srcW, 1 / srcH);
-    gl.uniform1i(U('flipY'), flipY ? 1 : 0);
     this.draw();
-    // 특징(encode)
-    this.conv('/encode/cnn0', this.img[k], this.e1, true);
-    this.conv('/encode/cnn1', this.e1, this.e2, true);
-    this.conv('/encode/cnn2', this.e2, this.e1, true);
-    this.conv('/encode/cnn3', this.e1, this.feat[k], false);
   };
 
-  /** 신경망 실행(load(0), load(1) 이후). 결과: this.out = {flow, mask} */
-  Net.prototype.run = function (t, dstFlow, dstMask) {
-    var gl = this.gl, w = this.size[0], h = this.size[1], cur = 0, b, i;
-    gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
-    for (b = 0; b < 4; b++) {
-      var B = this.blocks[b], first = b === 0 ? 1 : 0, pa = this.P.asm, U = this.U.bind(this, pa);
-      // 입력 조립
+  /** 그림 k(0/1)에 원본 텍스처를 넣는 단계 i(0~4: 축소, 특징 4층) */
+  Net.prototype.loadStep = function (k, srcTex, i) {
+    var gl = this.gl;
+    if (i === 0) {
+      var p = this.P.pre;
+      gl.useProgram(p);
+      this.target(this.img[k].tex, this.size[0], this.size[1]);
+      this.bind(0, srcTex); gl.uniform1i(this.U(p, 'S'), 0);
+      gl.uniform2f(this.U(p, 'netSize'), this.size[0], this.size[1]);
+      this.draw();
+    } else if (i === 1) this.conv('/encode/cnn0', this.img[k], this.e1, true);
+    else if (i === 2) this.conv('/encode/cnn1', this.e1, this.e2, true);
+    else if (i === 3) this.conv('/encode/cnn2', this.e2, this.e1, true);
+    else this.conv('/encode/cnn3', this.e1, this.feat[k], false);
+  };
+
+  /**
+   * 신경망 실행 작업. keyA/keyB = 그림을 구분하는 값(같은 그림이면 특징 계산을 다시 하지 않음)
+   * 반환: { steps: [함수...], i: 0 } - 엔진이 steps[i++]() 를 나눠 실행
+   */
+  Net.prototype.job = function (srcA, keyA, srcB, keyB, t, dstFlow, dstMask) {
+    var self = this, steps = [], st = { ka: 0, kb: 1, needA: true, needB: true };
+    // 어느 칸에 어떤 그림을 둘지는 실행 시점에 정한다(앞 작업이 끝난 뒤의 상태 기준)
+    function plan() {
+      var ka = self.key[0] === keyA ? 0 : self.key[1] === keyA ? 1 : -1;
+      var kb = self.key[0] === keyB ? 0 : self.key[1] === keyB ? 1 : -1;
+      if (ka < 0) ka = kb === 0 ? 1 : 0;
+      if (kb < 0 || kb === ka) kb = 1 - ka;
+      st.ka = ka; st.kb = kb;
+      st.needA = self.key[ka] !== keyA; st.needB = self.key[kb] !== keyB;
+      self.key[ka] = keyA; self.key[kb] = keyB;
+    }
+    function ld(which, i) { return function () { if (which === 0 ? st.needA : st.needB) self.loadStep(which === 0 ? st.ka : st.kb, which === 0 ? srcA : srcB, i); }; }
+    steps.push(function () { plan(); ld(0, 0)(); });
+    var i;
+    for (i = 1; i < 5; i++) steps.push(ld(0, i));
+    for (i = 0; i < 5; i++) steps.push(ld(1, i));
+    var cur = { v: 0 };
+    for (var b = 0; b < 4; b++) this.blockSteps(b, st, t, cur, steps, b === 3 ? dstFlow : null, b === 3 ? dstMask : null);
+    return { steps: steps, i: 0, done: function () { return this.i >= this.steps.length; } };
+  };
+
+  Net.prototype.blockSteps = function (b, st, t, cur, steps, dstFlow, dstMask) {
+    var self = this, B = this.blocks[b], first = b === 0 ? 1 : 0, pre = '/block' + b;
+    steps.push(function () {
+      var gl = self.gl, pa = self.P.asm, U = self.U.bind(self, pa), w = self.size[0], h = self.size[1];
       gl.useProgram(pa);
-      this.bindA(0, this.img[0]); gl.uniform1i(U('IA'), 0);
-      this.bindA(1, this.img[1]); gl.uniform1i(U('IB'), 1);
-      this.bindA(2, this.feat[0]); gl.uniform1i(U('FA'), 2);
-      this.bindA(3, this.feat[1]); gl.uniform1i(U('FB'), 3);
-      this.bind2(4, this.flow[cur]); gl.uniform1i(U('FL'), 4);
-      this.bind2(5, this.mask[cur]); gl.uniform1i(U('MK'), 5);
+      self.target(B.x.tex, B.x.W, B.x.H);
+      self.bind(0, self.img[st.ka].tex); gl.uniform1i(U('IA'), 0);
+      self.bind(1, self.img[st.kb].tex); gl.uniform1i(U('IB'), 1);
+      self.bind(2, self.feat[st.ka].tex); gl.uniform1i(U('FA'), 2);
+      self.bind(3, self.feat[st.kb].tex); gl.uniform1i(U('FB'), 3);
+      self.bind(4, self.flow[cur.v]); gl.uniform1i(U('FL'), 4);
+      self.bind(5, self.mask[cur.v]); gl.uniform1i(U('MK'), 5);
+      self.dims(pa, 'yd', B.x); gl.uniform1i(U('nOg'), 5);
       gl.uniform2i(U('netSize'), w, h); gl.uniform1i(U('s'), B.s); gl.uniform1i(U('first'), first); gl.uniform1f(U('t'), t);
-      for (i = 0; i < 5; i++) { this.target(B.x, i, B.lw, B.lh); gl.uniform1i(U('layer'), i); this.draw(); }
-      // 합성곱
-      var pre = '/block' + b;
-      this.conv(pre + '/conv0/conv0.0/conv0.0.0', B.x, B.h1, true);
-      this.conv(pre + '/conv0/conv0.1/conv0.1.0', B.h1, B.r0, true);
-      var a = B.r0, c = B.r1;
-      for (i = 0; i < 8; i++) { this.conv(pre + '/convblock/convblock.' + i + '/conv', a, c, true, a); var tmp = a; a = c; c = tmp; }
-      this.conv(pre + '/lastconv/lastconv.0', a, B.ct, false);
-      // 후처리: 움직임 누적
-      var pp = this.P.post, V = this.U.bind(this, pp), nxt = 1 - cur, last = b === 3 && dstFlow;
+      self.draw();
+    });
+    steps.push(function () { self.conv(pre + '/conv0/conv0.0/conv0.0.0', B.x, B.h1, true); });
+    steps.push(function () { self.conv(pre + '/conv0/conv0.1/conv0.1.0', B.h1, B.r0, true); });
+    for (var i = 0; i < 8; i++) (function (i) {
+      var a = i % 2 === 0 ? B.r0 : B.r1, c = i % 2 === 0 ? B.r1 : B.r0;
+      steps.push(function () { self.conv(pre + '/convblock/convblock.' + i + '/conv', a, c, true, a); });
+    })(i);
+    steps.push(function () { self.conv(pre + '/lastconv/lastconv.0', B.r0, B.ct, false); });
+    steps.push(function () {
+      var gl = self.gl, pp = self.P.post, V = self.U.bind(self, pp), w = self.size[0], h = self.size[1], nxt = 1 - cur.v;
       gl.useProgram(pp);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, last ? dstFlow : this.flow[nxt], 0);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, last ? dstMask : this.mask[nxt], 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, self.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dstFlow || self.flow[nxt], 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, dstMask || self.mask[nxt], 0);
       gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
       gl.viewport(0, 0, w, h);
-      this.bindA(0, B.ct); gl.uniform1i(V('CT'), 0);
-      this.bind2(1, this.flow[cur]); gl.uniform1i(V('FL'), 1);
+      self.bind(0, B.ct.tex); gl.uniform1i(V('CT'), 0); self.dims(pp, 'cd', B.ct);
+      self.bind(1, self.flow[cur.v]); gl.uniform1i(V('FL'), 1);
       gl.uniform2i(V('netSize'), w, h); gl.uniform2i(V('lowSize'), B.lw, B.lh); gl.uniform1i(V('s'), B.s); gl.uniform1i(V('first'), first);
-      this.draw();
+      self.draw();
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0);
       gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-      cur = nxt;
-    }
-    this.out = dstFlow ? { flow: dstFlow, mask: dstMask } : { flow: this.flow[cur], mask: this.mask[cur] };
+      if (dstFlow) self.out = { flow: dstFlow, mask: dstMask };
+      else { cur.v = nxt; self.out = { flow: self.flow[nxt], mask: self.mask[nxt] }; }
+    });
+  };
+
+  /** 한 번에 끝까지 실행(시험용). srcA/srcB = 2D 텍스처 */
+  Net.prototype.runAll = function (srcA, srcB, t, dstFlow, dstMask) {
+    this.key = [null, null];
+    var j = this.job(srcA, 'A', srcB, 'B', t, dstFlow, dstMask);
+    while (!j.done()) j.steps[j.i++]();
     return this.out;
   };
 
   window.FBRife = {
     Net: Net,
-    /** 가중치 불러오기: base = 'rife416l' 경로(확장자 제외) */
     loadNet: function (gl, jsonText, buffer) { return new Net(gl, JSON.parse(jsonText), buffer instanceof Uint16Array ? buffer : new Uint16Array(buffer)); },
     /** 32의 배수 신경망 크기(가로 w 기준, 영상 비율 유지) */
     fitSize: function (w, vw, vh) { w = Math.max(64, Math.round(w / 32) * 32); return [w, Math.max(64, Math.round(w * vh / vw / 32) * 32)]; }
