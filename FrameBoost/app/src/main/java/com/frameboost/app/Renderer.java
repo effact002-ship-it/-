@@ -46,6 +46,8 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
     private static final float DUP_THRESHOLD = 0.8f;          // 썸네일 평균 차이(0~255)
     private static final int THUMB_LEVEL = 3;                 // luma(1/4)의 3단계 밉 = 원본의 1/32
     private static final float OCCLUSION = 0.15f;
+    private static final long IDLE_NS = 1_000_000_000L;
+    private static final int BLACK_FRAMES = 20;            // 연속으로 검게 캡처되면 투명 모드
 
     private final HandlerThread thread = new HandlerThread("FrameBoostGL");
     private Handler gl;
@@ -289,7 +291,7 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         }
 
         if (sum < n * 3L) {
-            if (++blackCount == 90) main.post(listener::onBlackCapture);
+            if (++blackCount == BLACK_FRAMES) main.post(listener::onBlackCapture);
         } else {
             blackCount = 0;
         }
@@ -380,8 +382,9 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         GLES30.glViewport(0, 0, outW, outH);
 
-        if (cur < 0) {
-            GLES30.glClearColor(0f, 0f, 0f, 1f);
+        if (cur < 0 || blackCount >= BLACK_FRAMES || System.nanoTime() - lastArrival > IDLE_NS) {
+            // 캡처가 없거나, 검게만 나오거나, 1초 넘게 화면 변화가 없으면 투명하게 두어 원래 화면이 그대로 보이게 한다
+            GLES30.glClearColor(0f, 0f, 0f, 0f);
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
         } else if (bypass || next < 0) {
             blit(next >= 0 ? next : cur);
