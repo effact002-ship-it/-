@@ -89,7 +89,7 @@
   function setPref(k, v) { try { if (bridge()) bridge().setPref(k, v); } catch (e) {} }
   function applyRefresh() { try { if (bridge()) bridge().setRefresh(targetFps); } catch (e) {} }
   /** 자동 품질 시작 단계: 이 기기에서 마지막으로 안정적이던 단계(없으면 최저) */
-  function startLevel() { var l = getPref('autolv'); return PRESETS[l] ? l : 'min'; }
+  function startLevel() { var l = getPref('autolv'); return PRESETS[l] ? l : 'balanced'; }
   function activePreset() { return qualityMode === 'auto' ? autoLevel : qualityMode; }
 
   function loadPrefs() {
@@ -669,13 +669,15 @@
 
     var set = cut ? -1 : freeSet();
     if (!cut && set >= 0) {
-      // 신경망 모드여도 가벼운 기본 엔진 결과를 예비로 만들어 둔다(신경망이 제때 못 끝나면 이걸로 보간)
-      if (net) runNet(a, b, sets[set], set); else sets[set].nn = false;
+      if (net) { runNet(a, b, sets[set], set); }
+      else {
+      sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
       computeFlow(a, b, sets[set].abFbo, gs);
       computeFlow(b, a, sets[set].baFbo, [-gs[0], -gs[1]]);
       computeMask(a, b, sets[set]);
       computeProj(sets[set], gs);
+      }
     }
     var start = A.disp + latency, end = B.disp + latency;
     var now = performance.now();
@@ -730,7 +732,7 @@
 
   /** 프레임마다: 마감(해당 구간이 화면에 나올 시각)까지 남은 프레임 수에 맞춰 단계를 나눠 실행 */
   function runJobs(now) {
-    var frameMs = 1000 / displayHz(), budget = 0, k;
+    var frameMs = minFrameMs < 1e8 ? minFrameMs : 16.7, budget = 0, k;
     // 이미 사라진 구간의 작업은 버린다
     while (jobs.length && !pairUsesSet(jobs[0].set)) jobs.shift();
     if (!jobs.length) return;
@@ -741,13 +743,9 @@
       var frames = pr ? Math.max(1, (pr.start - now) / frameMs - 1) : 1;
       budget = Math.max(budget, Math.ceil(remain / frames));
     }
-    // 직전 프레임이 늦었으면 프레임당 단계 수를 줄이고, 계속 매끄러우면 조금씩 늘린다
     // 기준은 평소 프레임 간격(중앙값): 화면이 60Hz로 도는 기기를 '느리다'고 오판하지 않게
-    // 기준 = 기기 화면 주사율의 프레임 간격(120Hz면 8.3ms). 넘기면 줄이고, 여유 있으면 늘린다
-    if (lastSteps > 0 && lastDt > frameMs * 1.5) { stepCap = Math.max(1, Math.floor(stepCap * 0.7)); smoothRun = 0; }
-    else if (lastDt < frameMs * 1.2 && ++smoothRun >= 6) { stepCap = Math.min(400, Math.ceil(stepCap * 1.25)); smoothRun = 0; }
-    budget = Math.max(1, Math.min(budget, stepCap));
-    lastSteps = budget;
+    // 마감(구간이 화면에 나올 시각)까지 끝나도록 나눠 실행(build-23 방식). 프레임 간격 기반 조절은 폰에서 역효과라 뺌
+    budget = Math.max(2, Math.min(budget, 80));
     try {
       while (budget > 0 && jobs.length) {
         var j = jobs[0];
@@ -938,8 +936,10 @@
     var t = (now - p.start) / (p.end - p.start);
     var st = sets[p.set];
     if (net && st.nflow && !st.nn) {
-      // 신경망 계산이 제때 못 끝남: 예비(기본 엔진) 보간으로
+      // 신경망 계산이 제때 못 끝남: 깨지는 기본 엔진 대신 원본 그림
       if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; }
+      blit(t < 0.5 ? p.a : p.b);
+      return;
     }
     if (st.nn) {
       gl.useProgram(P.nn);
@@ -976,7 +976,7 @@
   /** 1초마다: 통계 표시, 자동 품질 조절 */
   function secondTick(now) {
     rafPerSec = rafCount;
-    var hz = displayHz();
+    var hz = minFrameMs < 1e8 ? 1000 / minFrameMs : 60;
     var playingAnim = !video.paused && pairs.length > 0;
     // 신경망: 제때 못 끝나면 먼저 미리 계산 여유를 늘리고, 상한에 닿았는데도 못 끝나면 품질을 낮춘다
     var nnBusy = false;
@@ -987,8 +987,8 @@
       nnMissSec = 0;
     }
     updateAudioDelay();
-    if (playingAnim && (rafPerSec < hz * 0.85 || nnBusy)) slowSecs++; else slowSecs = 0;
-    if (playingAnim && rafPerSec >= hz * 0.95 && !(net && (nnBoost > 120 || nnMiss > 0 || jobs.length > 3))) fastSecs++; else fastSecs = 0;
+    if (playingAnim && (rafPerSec < hz * 0.7 || nnBusy)) slowSecs++; else slowSecs = 0;
+    if (playingAnim && rafPerSec >= hz * 0.92 && !(net && (nnBoost > 120 || nnMiss > 0))) fastSecs++; else fastSecs = 0;
     nnMiss = 0;
     if (coolDown > 0) coolDown--;
     slowHint = false;
