@@ -59,7 +59,8 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
-  var stepCap = 12, smoothRun = 0, lastSteps = 0, lastDt = 0;
+  var stepCap = 24, smoothRun = 0, lastSteps = 0, lastDt = 0, dts = [];
+  function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '';
@@ -728,8 +729,10 @@
       budget = Math.max(budget, Math.ceil(remain / frames));
     }
     // 직전 프레임이 늦었으면 프레임당 단계 수를 줄이고, 계속 매끄러우면 조금씩 늘린다
-    if (lastDt > frameMs * 1.6 && lastSteps > 2) { stepCap = Math.max(2, Math.floor(stepCap * 0.7)); smoothRun = 0; }
-    else if (lastDt < frameMs * 1.25 && ++smoothRun >= 8) { stepCap = Math.min(400, Math.ceil(stepCap * 1.3)); smoothRun = 0; }
+    // 기준은 평소 프레임 간격(중앙값): 화면이 60Hz로 도는 기기를 '느리다'고 오판하지 않게
+    var med = dtMedian() || frameMs;
+    if (lastDt > med * 1.7 && lastSteps > 4) { stepCap = Math.max(8, Math.floor(stepCap * 0.75)); smoothRun = 0; }
+    else if (lastDt < med * 1.3 && ++smoothRun >= 6) { stepCap = Math.min(400, Math.ceil(stepCap * 1.3)); smoothRun = 0; }
     budget = Math.max(1, Math.min(budget, stepCap));
     lastSteps = budget;
     try {
@@ -875,6 +878,7 @@
     rafCount++;
     if (lastRaf) { var dtf = ts - lastRaf; if (dtf > 2 && dtf < minFrameMs) minFrameMs = dtf; }
     lastDt = lastRaf ? ts - lastRaf : 0;
+    if (lastDt > 0 && lastDt < 200) { dts.push(lastDt); if (dts.length > 60) dts.shift(); }
     lastRaf = ts;
 
     if (!video.paused && now - lastVfc > 300 && video.currentTime !== lastTime) {
@@ -1267,7 +1271,11 @@
       var e = els[i];
       if (e === subEl || (panel && panel.contains(e))) continue;
       var t = (e.innerText || '').trim();
-      if (!t || t.length > 300 || t.length <= best.length) continue;
+      // 자막은 짧다(3줄, 120자 이하). 메뉴/목록/버튼이 든 요소나 설정 화면은 제외
+      if (!t || t.length > 120 || t.split('\n').length > 3 || t.length <= best.length) continue;
+      if (e.checkVisibility && !e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+      if (e.querySelector('button,input,select,li,a,[role]')) continue;
+      if (e.closest('[role*="menu" i],[role="listbox"],[role="dialog"],[class*="setting" i],[class*="menu" i],[class*="option" i],[class*="popup" i],[class*="panel" i]')) continue;
       var cs = getComputedStyle(e);
       if (cs.display === 'none' || cs.visibility === 'hidden' || +cs.opacity === 0) continue;
       var r = e.getBoundingClientRect();

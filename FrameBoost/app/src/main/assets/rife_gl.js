@@ -288,7 +288,8 @@
   };
 
   /** 합성곱 한 층을 계산량에 맞춰 여러 단계로 쪼갠다(한 단계가 한 화면 프레임을 넘지 않게) */
-  Net.prototype.STEP_MAC = 16e6;
+  // 쪼개기는 휴대폰 GPU에서 조각마다 큰 텍스처 전체를 다시 읽고 써서 역효과(build-25) -> 사실상 끔
+  Net.prototype.STEP_MAC = 1e12;
   Net.prototype.convSteps = function (name, X, Y, act, Res) {
     var self = this, I = this.L[name], macs = Y.W * Y.H * I.nIg * (I.isT ? 4 : 9) * 16;
     var n = Math.max(1, Math.min(32, Math.ceil(macs / this.STEP_MAC))), out = [];
