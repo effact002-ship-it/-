@@ -32,7 +32,7 @@
   var BLACK_FRAMES = 30;
   var SCENE_CUT = 45;       // 화면 이동 보정 후에도 평균 차이가 이보다 크면 장면 전환
   var GLOBAL_SEARCH = 10;
-  var NSLOT = 14, NSET = 10, PSIZE = 2.0;
+  var NSLOT = 18, NSET = 10, NSET_NN = 16, PSIZE = 2.0;
   var MAX_LATENCY = 160;
   var LOOK_CAPS = [300, 500, 800]; // 신경망 미리 계산 상한(ms) 선택지
   var TARGETS = [120, 144, 90, 60];
@@ -413,11 +413,13 @@
     }
     for (i = 0; i < sets.length; i++) {
       var st = sets[i];
-      gl.deleteTexture(st.ab); gl.deleteTexture(st.ba); gl.deleteTexture(st.mask);
-      gl.deleteFramebuffer(st.abFbo); gl.deleteFramebuffer(st.baFbo); gl.deleteFramebuffer(st.maskFbo);
-      gl.deleteTexture(st.bad); gl.deleteFramebuffer(st.badFbo);
+      if (st.ab) {
+        gl.deleteTexture(st.ab); gl.deleteTexture(st.ba); gl.deleteTexture(st.mask);
+        gl.deleteFramebuffer(st.abFbo); gl.deleteFramebuffer(st.baFbo); gl.deleteFramebuffer(st.maskFbo);
+        gl.deleteTexture(st.bad); gl.deleteFramebuffer(st.badFbo); gl.deleteTexture(st.proj);
+      }
       if (st.nflow) { gl.deleteTexture(st.nflow); gl.deleteTexture(st.nmask); }
-      gl.deleteTexture(st.proj); for (var k = 0; k < st.projFbo.length; k++) gl.deleteFramebuffer(st.projFbo[k]);
+      for (var k = 0; k < st.projFbo.length; k++) gl.deleteFramebuffer(st.projFbo[k]);
     }
     gl.deleteRenderbuffer(projDepth);
     for (i = 0; i < lvTex.length; i++) { gl.deleteTexture(lvTex[i]); gl.deleteFramebuffer(lvFbo[i]); }
@@ -478,7 +480,12 @@
     gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, lumaW, lumaH);
     medTex = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
     medFbo = newFbo(medTex);
-    for (i = 0; i < NSET; i++) {
+    for (i = 0; i < (net ? NSET_NN : NSET); i++) {
+      if (net) {
+        // 신경망 모드: 움직임/섞는 비율(신경망 해상도)만 있으면 된다(기본 엔진용 큰 텍스처 생략 -> 칸을 더 많이)
+        sets.push({ projFbo: [], nn: false, nflow: newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR), nmask: newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR) });
+        continue;
+      }
       var ab = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
       var ba = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
       var mk = newTex(1, gl.RGBA8, maskW, maskH, gl.LINEAR);
@@ -499,10 +506,8 @@
         if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('FBO 생성 실패(투영)');
         pf.push(fb);
       }
-      var st0 = { ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk),
-        bad: bd, badFbo: newFbo(bd), proj: pj, projFbo: pf, nflow: null, nmask: null, nn: false };
-      if (net) { st0.nflow = newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR); st0.nmask = newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR); }
-      sets.push(st0);
+      sets.push({ ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk),
+        bad: bd, badFbo: newFbo(bd), proj: pj, projFbo: pf, nflow: null, nmask: null, nn: false });
     }
     resetTimeline();
     resize();
