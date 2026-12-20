@@ -14,7 +14,20 @@ android {
         versionName '0.1'
     }
 
+    signingConfigs {
+        debug {
+            // 빌드마다 서명이 바뀌지 않도록 고정 키 사용 (업데이트 설치 가능)
+            storeFile file('frameboost-debug.jks')
+            storePassword 'frameboost'
+            keyAlias 'frameboost'
+            keyPassword 'frameboost'
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
         }
