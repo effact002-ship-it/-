@@ -12,6 +12,7 @@
  */
 (function () {
   'use strict';
+  if (window.FBRife) return;
 
   var VS = '#version 300 es\n' +
     'void main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n';
@@ -289,7 +290,7 @@
   };
 
   /** 신경망 실행(load(0), load(1) 이후). 결과: this.out = {flow, mask} */
-  Net.prototype.run = function (t) {
+  Net.prototype.run = function (t, dstFlow, dstMask) {
     var gl = this.gl, w = this.size[0], h = this.size[1], cur = 0, b, i;
     gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
     for (b = 0; b < 4; b++) {
@@ -312,11 +313,11 @@
       for (i = 0; i < 8; i++) { this.conv(pre + '/convblock/convblock.' + i + '/conv', a, c, true, a); var tmp = a; a = c; c = tmp; }
       this.conv(pre + '/lastconv/lastconv.0', a, B.ct, false);
       // 후처리: 움직임 누적
-      var pp = this.P.post, V = this.U.bind(this, pp), nxt = 1 - cur;
+      var pp = this.P.post, V = this.U.bind(this, pp), nxt = 1 - cur, last = b === 3 && dstFlow;
       gl.useProgram(pp);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.flow[nxt], 0);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.mask[nxt], 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, last ? dstFlow : this.flow[nxt], 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, last ? dstMask : this.mask[nxt], 0);
       gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
       gl.viewport(0, 0, w, h);
       this.bindA(0, B.ct); gl.uniform1i(V('CT'), 0);
@@ -327,13 +328,15 @@
       gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
       cur = nxt;
     }
-    this.out = { flow: this.flow[cur], mask: this.mask[cur] };
+    this.out = dstFlow ? { flow: dstFlow, mask: dstMask } : { flow: this.flow[cur], mask: this.mask[cur] };
     return this.out;
   };
 
   window.FBRife = {
     Net: Net,
     /** 가중치 불러오기: base = 'rife416l' 경로(확장자 제외) */
-    loadNet: function (gl, jsonText, buffer) { return new Net(gl, JSON.parse(jsonText), new Uint16Array(buffer)); }
+    loadNet: function (gl, jsonText, buffer) { return new Net(gl, JSON.parse(jsonText), buffer instanceof Uint16Array ? buffer : new Uint16Array(buffer)); },
+    /** 32의 배수 신경망 크기(가로 w 기준, 영상 비율 유지) */
+    fitSize: function (w, vw, vh) { w = Math.max(64, Math.round(w / 32) * 32); return [w, Math.max(64, Math.round(w * vh / vw / 32) * 32)]; }
   };
 })();
