@@ -59,8 +59,11 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
+  var batchFence = null, batchCap = 8, batchSlow = false;
   var allocNnW = 0, stepCap = 4, smoothRun = 0, lastSteps = 0, lastDt = 0, dts = [];
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
+  // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
+  var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, gaps: [] };
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '';
@@ -395,7 +398,7 @@
     P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
     P.nn = prog(FS_NN);
-    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0;
+    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0; batchFence = null; batchCap = 8; batchSlow = false;
     if (engineMode === 'nn') initNet();
     P.splat = prog(FS_SPLAT, VS_SPLAT);
     capW = capH = 0;
@@ -673,6 +676,7 @@
     }
 
     var set = cut ? -1 : freeSet();
+    if (cut) D.cut++; else if (set < 0) D.noset++;
     if (!cut && set >= 0) {
       if (net) { runNet(a, b, sets[set], set); }
       else {
@@ -687,8 +691,9 @@
     var start = A.disp + latency, end = B.disp + latency;
     var now = performance.now();
     if (pairs.length) start = Math.max(start, pairs[pairs.length - 1].end);
-    if (end <= now) { pairs = []; return; } // 너무 늦게 도착: 건너뜀
+    if (end <= now) { D.late++; pairs = []; return; } // 너무 늦게 도착: 건너뜀
     pairs.push({ a: a, b: b, set: set, start: start, end: end });
+    if (set >= 0) D.pairs++;
   }
 
   // ---------------------------------------------------------------- 신경망(RIFE 4.16 lite) 모드
@@ -748,9 +753,18 @@
       var frames = pr ? Math.max(1, (pr.start - now) / frameMs - 1) : 1;
       budget = Math.max(budget, Math.ceil(remain / frames));
     }
-    // 기준은 평소 프레임 간격(중앙값): 화면이 60Hz로 도는 기기를 '느리다'고 오판하지 않게
-    // 마감(구간이 화면에 나올 시각)까지 끝나도록 나눠 실행(build-23 방식). 프레임 간격 기반 조절은 폰에서 역효과라 뺌
-    budget = Math.max(2, Math.min(budget, 80));
+    // GPU가 앞 묶음을 아직 못 끝냈으면 이번 프레임은 넣지 않는다(쌓이면 화면 출력이 그 뒤에 밀려 멈칫함).
+    // 다음 프레임까지 못 끝낼 만큼 무거우면 묶음 크기를 줄이고, 제때 끝나면 조금씩 늘린다.
+    if (batchFence) {
+      if (gl.getSyncParameter(batchFence, gl.SYNC_STATUS) !== gl.SIGNALED) {
+        if (!batchSlow) { batchCap = Math.max(1, Math.floor(batchCap / 2)); batchSlow = true; }
+        return;
+      }
+      gl.deleteSync(batchFence); batchFence = null;
+      if (!batchSlow) batchCap = Math.min(80, batchCap + 1);
+      batchSlow = false;
+    }
+    budget = Math.max(1, Math.min(budget, batchCap));
     try {
       while (budget > 0 && jobs.length) {
         var j = jobs[0];
@@ -766,6 +780,7 @@
           while (jobs.length && !pairUsesSet(jobs[0].set)) jobs.shift();
         }
       }
+      batchFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
     } catch (e) { jobs = []; netFail(e); }
   }
@@ -912,6 +927,7 @@
 
     var tooSoon = !dirty && now - lastDraw < 1000 / targetFps - 2;
     if ((busy || dirty) && !tooSoon) {
+      if (lastDraw && busy) { D.gaps.push(now - lastDraw); if (D.gaps.length > 2000) D.gaps.shift(); }
       lastDraw = now;
       dirty = false;
       render(p, now);
@@ -942,11 +958,12 @@
     var st = sets[p.set];
     if (net && st.nflow && !st.nn) {
       // 신경망 계산이 제때 못 끝남: 깨지는 기본 엔진 대신 원본 그림
-      if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; }
+      if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; D.miss++; }
       blit(t < 0.5 ? p.a : p.b);
       return;
     }
     if (st.nn) {
+      if (!p.counted) { p.counted = true; D.ok++; }
       gl.useProgram(P.nn);
       bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.nflow); bind(3, st.nmask);
       gl.uniform1i(U(P.nn, 'FA'), 0); gl.uniform1i(U(P.nn, 'FB'), 1); gl.uniform1i(U(P.nn, 'NF'), 2); gl.uniform1i(U(P.nn, 'NM'), 3);
@@ -989,6 +1006,7 @@
       var capNow = audioOn() ? 0 : 300; // 소리 맞춤이면 지연은 고정(lookCap)이라 여유를 더 늘릴 수 없음
       if (nnMissSec > 1) { if (nnBoost < capNow) nnBoost = Math.min(capNow, nnBoost + 60); else nnBusy = true; }
       else if (nnBoost > 0) nnBoost = Math.max(0, nnBoost - 15);
+      if (nnMissSec >= 3 && qualityMode === 'auto') { slowSecs = 1; nnBusy = true; } // 늦음이 잦으면 바로 낮춤
       nnMissSec = 0;
     }
     updateAudioDelay();
@@ -1548,6 +1566,19 @@
 
   // ---------------------------------------------------------------- 시험대용(앱 동작에는 사용 안 함)
   // 그림 두 장을 넣고 원하는 시점 t의 보간 결과를 받아 품질을 측정할 때 쓴다.
+  /** 시뮬레이터용 진단: 수치를 돌려주고 초기화 */
+  FB._debug = {
+    stats: function () {
+      var g = D.gaps.slice().sort(function (a, b) { return a - b; }), n = g.length;
+      var r = { pairs: D.pairs, ok: D.ok, miss: D.miss, noset: D.noset, late: D.late, cut: D.cut, jobs: jobs.length,
+        gapMed: n ? g[n >> 1] : 0, gap95: n ? g[Math.floor(n * 0.95)] : 0, gapMax: n ? g[n - 1] : 0,
+        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
+      D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, gaps: [] };
+      return r;
+    },
+    net: function () { return net; }
+  };
+
   FB._test = {
     setup: function (w, h, preset) {
       canvas = document.createElement('canvas');

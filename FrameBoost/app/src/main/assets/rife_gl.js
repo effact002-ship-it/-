@@ -261,7 +261,9 @@
     gl.viewport(0, 0, w, h);
   };
   Net.prototype.bind = function (unit, t) { var gl = this.gl; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); };
-  Net.prototype.draw = function () { this.gl.drawArrays(this.gl.TRIANGLES, 0, 3); };
+  // repeat: 시뮬레이터용(느린 GPU 흉내로 같은 그리기를 여러 번)
+  Net.prototype.repeat = 1;
+  Net.prototype.draw = function () { for (var r = 0; r < this.repeat; r++) this.gl.drawArrays(this.gl.TRIANGLES, 0, 3); };
   Net.prototype.dims = function (p, name, T) { this.gl.uniform3i(this.U(p, name), T.w, T.h, T.cols); };
 
   Net.prototype.conv = function (name, X, Y, act, Res, part, nparts) {
