@@ -59,7 +59,7 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
-  var stepCap = 24, smoothRun = 0, lastSteps = 0, lastDt = 0, dts = [];
+  var allocNnW = 0, stepCap = 4, smoothRun = 0, lastSteps = 0, lastDt = 0, dts = [];
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
@@ -76,6 +76,13 @@
   var minFrameMs = 1e9, lastRaf = 0, slowSecs = 0, fastSecs = 0, coolDown = 0, rafPerSec = 0, slowHint = false;
 
   function bridge() { return window.FBAndroid; }
+  /** 기기 화면 주사율(앱이 알려줌). 없으면 지금까지 본 가장 짧은 프레임 간격으로 추정 */
+  function displayHz() {
+    var h = 0;
+    try { if (bridge() && bridge().getHz) h = +bridge().getHz(); } catch (e) {}
+    if (!(h > 20)) h = minFrameMs < 1e8 ? 1000 / minFrameMs : 60;
+    return Math.min(h, targetFps + 1);
+  }
   function toast(m) { try { if (bridge()) bridge().toast(m); } catch (e) {} }
   function setMode(on) { try { if (bridge()) bridge().onMode(on); } catch (e) {} }
   function getPref(k) { try { return bridge() ? (bridge().getPref(k) || '') : ''; } catch (e) { return ''; } }
@@ -432,6 +439,7 @@
     freeTextures();
     capW = w; capH = h;
     procDiv = PRESETS[activePreset()].div;
+    allocNnW = PRESETS[activePreset()].nnW;
     if (net) {
       var ns = FBRife.fitSize(PRESETS[activePreset()].nnW, capW, capH);
       nnW = ns[0]; nnH = ns[1];
@@ -552,7 +560,7 @@
   function ingest(media, disp) {
     var w = video.videoWidth, h = video.videoHeight;
     if (!w || !h) return;
-    if (w !== capW || h !== capH || procDiv !== PRESETS[activePreset()].div) alloc(w, h);
+    if (w !== capW || h !== capH || procDiv !== PRESETS[activePreset()].div || (net && allocNnW !== PRESETS[activePreset()].nnW)) alloc(w, h);
     pollPending();
     var s = freeSlot();
     if (s < 0) return; // 처리가 밀리면 이번 프레임은 건너뜀
@@ -650,9 +658,14 @@
     // 지연(L): 최근 그림 간격 중 가장 긴 것 + 여유. 늘어날 땐 바로, 줄어들 땐 천천히.
     recentDur.push(dur);
     if (recentDur.length > 16) recentDur.shift();
-    var cap = net ? (audioOn() ? lookCap : 300) : MAX_LATENCY;
-    var want = Math.min(cap, Math.max(60, Math.max.apply(null, recentDur) + 30 + (net ? nnBoost : 0)));
-    latency = want > latency ? want : latency * 0.97 + want * 0.03;
+    if (audioOn()) {
+      // 소리 맞춤: 지연을 고정(움직이면 소리가 늘어지거나 깨짐). 고정 지연 전체가 미리 계산 여유가 된다
+      latency = lookCap;
+    } else {
+      var cap = net ? 300 : MAX_LATENCY;
+      var want = Math.min(cap, Math.max(60, Math.max.apply(null, recentDur) + 30 + (net ? nnBoost : 0)));
+      latency = want > latency ? want : latency * 0.97 + want * 0.03;
+    }
 
     var set = cut ? -1 : freeSet();
     if (!cut && set >= 0) {
@@ -717,7 +730,7 @@
 
   /** 프레임마다: 마감(해당 구간이 화면에 나올 시각)까지 남은 프레임 수에 맞춰 단계를 나눠 실행 */
   function runJobs(now) {
-    var frameMs = minFrameMs < 1e8 ? minFrameMs : 16.7, budget = 0, k;
+    var frameMs = 1000 / displayHz(), budget = 0, k;
     // 이미 사라진 구간의 작업은 버린다
     while (jobs.length && !pairUsesSet(jobs[0].set)) jobs.shift();
     if (!jobs.length) return;
@@ -730,9 +743,9 @@
     }
     // 직전 프레임이 늦었으면 프레임당 단계 수를 줄이고, 계속 매끄러우면 조금씩 늘린다
     // 기준은 평소 프레임 간격(중앙값): 화면이 60Hz로 도는 기기를 '느리다'고 오판하지 않게
-    var med = dtMedian() || frameMs;
-    if (lastDt > med * 1.7 && lastSteps > 4) { stepCap = Math.max(8, Math.floor(stepCap * 0.75)); smoothRun = 0; }
-    else if (lastDt < med * 1.3 && ++smoothRun >= 6) { stepCap = Math.min(400, Math.ceil(stepCap * 1.3)); smoothRun = 0; }
+    // 기준 = 기기 화면 주사율의 프레임 간격(120Hz면 8.3ms). 넘기면 줄이고, 여유 있으면 늘린다
+    if (lastSteps > 0 && lastDt > frameMs * 1.5) { stepCap = Math.max(1, Math.floor(stepCap * 0.7)); smoothRun = 0; }
+    else if (lastDt < frameMs * 1.2 && ++smoothRun >= 6) { stepCap = Math.min(400, Math.ceil(stepCap * 1.25)); smoothRun = 0; }
     budget = Math.max(1, Math.min(budget, stepCap));
     lastSteps = budget;
     try {
@@ -963,19 +976,19 @@
   /** 1초마다: 통계 표시, 자동 품질 조절 */
   function secondTick(now) {
     rafPerSec = rafCount;
-    var hz = minFrameMs < 1e8 ? 1000 / minFrameMs : 60;
+    var hz = displayHz();
     var playingAnim = !video.paused && pairs.length > 0;
     // 신경망: 제때 못 끝나면 먼저 미리 계산 여유를 늘리고, 상한에 닿았는데도 못 끝나면 품질을 낮춘다
     var nnBusy = false;
     if (net) {
-      var capNow = audioOn() ? lookCap : 300;
-      if (nnMissSec > 0) { if (nnBoost < capNow) nnBoost = Math.min(capNow, nnBoost + 60); else nnBusy = true; }
+      var capNow = audioOn() ? 0 : 300; // 소리 맞춤이면 지연은 고정(lookCap)이라 여유를 더 늘릴 수 없음
+      if (nnMissSec > 1) { if (nnBoost < capNow) nnBoost = Math.min(capNow, nnBoost + 60); else nnBusy = true; }
       else if (nnBoost > 0) nnBoost = Math.max(0, nnBoost - 15);
       nnMissSec = 0;
     }
     updateAudioDelay();
-    if (playingAnim && (rafPerSec < hz * 0.7 || nnBusy)) slowSecs++; else slowSecs = 0;
-    if (playingAnim && rafPerSec >= hz * 0.92 && !(net && (nnBoost > 120 || nnMiss > 0))) fastSecs++; else fastSecs = 0;
+    if (playingAnim && (rafPerSec < hz * 0.85 || nnBusy)) slowSecs++; else slowSecs = 0;
+    if (playingAnim && rafPerSec >= hz * 0.95 && !(net && (nnBoost > 120 || nnMiss > 0 || jobs.length > 3))) fastSecs++; else fastSecs = 0;
     nnMiss = 0;
     if (coolDown > 0) coolDown--;
     slowHint = false;
@@ -1302,7 +1315,6 @@
         if (tt) text += (text ? '\n' : '') + tt;
       }
     }
-    if (!text) text = siteSubtitle();
     if (text === lastSub) return;
     lastSub = text;
     subEl.textContent = text;
@@ -1399,13 +1411,14 @@
     if (!audioAllowed(video)) { audioState = '맞춤 불가(다른 서버 영상)'; return; }
     var AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) { audioState = '맞춤 불가'; return; }
-    var ctx = new AC();
+    var ctx;
+    try { ctx = new AC({ latencyHint: 'playback' }); } catch (e) { ctx = new AC(); }
     var connect = function () {
       if (video.__fbAudio || ctx.state !== 'running') return;
       try {
-        var src = ctx.createMediaElementSource(video), dl = ctx.createDelay(1.5);
-        src.connect(dl); dl.connect(ctx.destination);
-        video.__fbAudio = { ctx: ctx, delay: dl };
+        var src = ctx.createMediaElementSource(video), dl = ctx.createDelay(1.5), gn = ctx.createGain();
+        src.connect(dl); dl.connect(gn); gn.connect(ctx.destination);
+        video.__fbAudio = { ctx: ctx, delay: dl, gain: gn, cur: 0 };
         audioState = '';
         updateAudioDelay();
       } catch (e) { audioState = '맞춤 불가'; }
@@ -1425,8 +1438,17 @@
   function updateAudioDelay() {
     var A = video && video.__fbAudio;
     if (!A) return;
-    var d = audioOn() && interpOn ? latency / 1000 : 0;
-    try { A.delay.delayTime.setTargetAtTime(d, A.ctx.currentTime, 0.15); } catch (e) {}
+    // 웹 오디오 자체 지연(baseLatency)만큼은 덜 늦춘다
+    var d = audioOn() && interpOn ? Math.max(0, latency / 1000 - (A.ctx.baseLatency || 0)) : 0;
+    if (Math.abs(d - A.cur) < 0.005) return;
+    A.cur = d;
+    try {
+      var t = A.ctx.currentTime;
+      A.gain.gain.cancelScheduledValues(t);
+      A.gain.gain.setTargetAtTime(0, t, 0.02);
+      A.delay.delayTime.setValueAtTime(d, t + 0.1);
+      A.gain.gain.setTargetAtTime(1, t + 0.12, 0.03);
+    } catch (e) {}
   }
 
   function onContextLost(e) {

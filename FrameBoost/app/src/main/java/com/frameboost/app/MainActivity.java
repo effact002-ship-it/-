@@ -242,6 +242,12 @@ public class MainActivity extends Activity {
             return android.util.Base64.encodeToString(w, from, len, android.util.Base64.NO_WRAP);
         }
 
+        /** 기기 화면 주사율(앱이 요청한 화면 모드 기준) */
+        @JavascriptInterface
+        public float getHz() {
+            return pickedHz;
+        }
+
         @JavascriptInterface
         public void toast(String msg) {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
@@ -288,6 +294,7 @@ public class MainActivity extends Activity {
                         && (atLeast == null || m.getRefreshRate() < atLeast.getRefreshRate())) atLeast = m;
             }
             Display.Mode pick = atLeast != null ? atLeast : highest;
+            pickedHz = pick.getRefreshRate();
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             lp.preferredDisplayModeId = pick.getModeId();
             lp.preferredRefreshRate = pick.getRefreshRate();
@@ -295,6 +302,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
     }
 
+    private volatile float pickedHz = 0f;
     private static final int NN_PART = 1 << 20;
     private byte[] nnWeights;
 
