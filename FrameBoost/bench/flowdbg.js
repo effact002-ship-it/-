@@ -1,0 +1,10 @@
+const { chromium } = require('playwright'); const http=require('http'),fs=require('fs'),path=require('path');
+const ENGINE=process.argv[2], sc=process.argv[3], A=+process.argv[4], B=+process.argv[5];
+const srv=http.createServer((q,r)=>{const u=q.url.split('?')[0]; const f=u==='/'?null:(u==='/engine.js'?ENGINE:path.join(__dirname,u)); if(!f){r.writeHead(200,{'Content-Type':'text/html'});return r.end('<body></body>');} r.writeHead(200); fs.createReadStream(f).pipe(r);}).listen(8767);
+(async()=>{const b=await chromium.launch({args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']}); const p=await b.newPage();
+p.on('pageerror',e=>console.log('ERR',e.message));
+await p.goto('http://localhost:8767/'); await p.addScriptTag({url:'/engine.js'});
+const out=await p.evaluate(async([sc,A,B])=>{__FB._test.setup(960,540,'balanced'); const load=s=>new Promise(ok=>{const i=new Image();i.onload=()=>ok(i);i.src=s;}); const pad=n=>String(n).padStart(4,'0');
+ const info=__FB._test.pair(await load(`/scenes/${sc}/truth_${pad(A)}.png`),await load(`/scenes/${sc}/truth_${pad(B)}.png`));
+ const res={info, ab:__FB._test.flow('ab'), lv:[0,1,2,3].map(l=>__FB._test.flow('lv',l))}; return res;},[sc,A,B]);
+fs.writeFileSync(path.join(__dirname,'flow.json'),JSON.stringify(out)); console.log(JSON.stringify(out.info)); await b.close(); srv.close();})();
