@@ -59,11 +59,11 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
-  var batchFence = null, batchCap = 8, batchSlow = false;
+  var batchFence = null, batchCap = 8, batchSlow = false, MAX_JOBS = 3, benchText = '', benchUntil = 0;
   var allocNnW = 0, stepCap = 4, smoothRun = 0, lastSteps = 0, lastDt = 0, dts = [];
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
-  var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, gaps: [] };
+  var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '';
@@ -720,11 +720,38 @@
     return window.__FBW;
   }
 
+  /** 메뉴 '속도 측정': 두 신경망 방식(텍스처/유니폼 버퍼)을 품질 단계 크기별로 재고, 빠른 방식을 이 기기에 기억 */
+  function runBench() {
+    if (!net || !capW || lastDistinct < 0) { toast('영상을 재생한 뒤 측정해 주세요'); return; }
+    toast('측정 중(몇 초 멈춰요)');
+    setTimeout(function () {
+      try {
+        jobs = [];
+        var sizes = [], lv = ['high', 'balanced', 'saver', 'min'];
+        for (var i = 0; i < lv.length; i++) sizes.push(FBRife.fitSize(PRESETS[lv[i]].nnW, capW, capH));
+        var src = slots[lastDistinct].tex, r = net.bench(src, src, sizes, ['tex', 'ubo']);
+        var cur = nnW + 'x' + nnH, t = r['tex ' + cur], u = r['ubo ' + cur], best = (u && t && u < t) ? 'ubo' : 'tex';
+        net.mode = best; setPref('nnmode', best);
+        var lines = ['속도 측정(신경망 1회 ms, 낮을수록 빠름)'];
+        for (var j = 0; j < sizes.length; j++) {
+          var k = sizes[j][0] + 'x' + sizes[j][1];
+          lines.push(PRESETS[lv[j]].name + ' ' + k + ': 텍스처 ' + r['tex ' + k] + ' / 버퍼 ' + (r['ubo ' + k] !== undefined ? r['ubo ' + k] : '불가' + (net.uboErr ? '(' + net.uboErr + ')' : '')));
+        }
+        lines.push('선택: ' + (best === 'ubo' ? '버퍼' : '텍스처'));
+        benchText = lines.join('\n'); benchUntil = performance.now() + 30000;
+        net.key = [null, null];
+        for (var q = 0; q < pairs.length; q++) { var p = pairs[q]; if (p.set >= 0 && !sets[p.set].nn) runNet(p.a, p.b, sets[p.set], p.set); }
+        updateOsd();
+      } catch (e) { toast('측정 실패: ' + (e.message || e)); }
+    }, 50);
+  }
+
   function initNet() {
     try {
       if (!window.FBRife) throw new Error('신경망 코드가 없어요');
       var W = netWeights();
       net = FBRife.loadNet(gl, W.meta, W.w);
+      if (getPref('nnmode') === 'ubo' && net.uboOk) net.mode = 'ubo';
       nnFail = '';
     } catch (e) { netFail(e); }
   }
@@ -737,6 +764,7 @@
   /** 신경망 작업을 대기열에 넣는다(실제 계산은 runJobs가 프레임마다 나눠서) */
   function runNet(a, b, st, setIdx) {
     st.nn = false;
+    if (jobs.length >= MAX_JOBS) { D.skip++; return; } // 밀려 있으면 쌓지 않음(어차피 늦게 끝나 버려질 계산)
     if (st.nw !== nnW || st.nh !== nnH) {
       // 품질 단계가 바뀐 뒤 처음 쓰는 칸: 새 크기로 다시 만든다(이미 계산된 다른 칸은 옛 크기 그대로 써도 됨)
       gl.deleteTexture(st.nflow); gl.deleteTexture(st.nmask);
@@ -1158,6 +1186,7 @@
       if (audioSync) setupAudio(); updateAudioDelay();
     });
     row2.appendChild(audioBtn);
+    row2.appendChild(btn('속도 측정', runBench));
     targetBtn = btn('', function () {
       targetFps = TARGETS[(TARGETS.indexOf(targetFps) + 1) % TARGETS.length];
       setPref('target', String(targetFps));
@@ -1226,11 +1255,12 @@
       '원본 ' + srcCount + 'fps -> 출력 ' + outCount + 'fps (보간 ' + interpCount + ')\n' +
       '화면 갱신 ' + rafPerSec + '/' + Math.round(hz || 0) + 'Hz | 목표 ' + targetFps + 'fps' + curHzText() + '\n' +
       '품질 ' + q + ' | 지연 ' + Math.round(latency) + 'ms\n' +
-      (net ? '엔진 신경망 ' + nnW + 'x' + nnH + ' | 쌍 완료 ' + Math.round(nnMs) + 'ms | 대기 ' + jobs.length + '\n' +
+      (net ? '엔진 신경망(' + (net.mode === 'ubo' ? '버퍼' : '텍스처') + ') ' + nnW + 'x' + nnH + ' | 쌍 완료 ' + Math.round(nnMs) + 'ms | 대기 ' + jobs.length + '\n' +
         '미리 계산 +' + Math.round(nnBoost) + 'ms | 소리 ' + (audioOn() ? '맞춤 ' + Math.round(latency) + 'ms' : (audioState || '그대로')) + '\n'
         : '엔진 기본' + (nnFail ? '(' + nnFail + ')' : '') + '\n') +
       '장면전환 ' + cutTotal + (capW ? ' | 영상 ' + capW + 'x' + capH : '') +
-      (slowHint ? '\n화면 갱신이 밀려요. 품질을 낮춰 보세요.' : '');
+      (slowHint ? '\n화면 갱신이 밀려요. 품질을 낮춰 보세요.' : '') +
+      (benchText && performance.now() < benchUntil ? '\n' + benchText : '');
     osdEl.style.display = 'block';
   }
 
@@ -1593,10 +1623,10 @@
   FB._debug = {
     stats: function () {
       var g = D.gaps.slice().sort(function (a, b) { return a - b; }), n = g.length;
-      var r = { pairs: D.pairs, ok: D.ok, miss: D.miss, noset: D.noset, late: D.late, cut: D.cut, jobs: jobs.length,
+      var r = { pairs: D.pairs, ok: D.ok, miss: D.miss, skip: D.skip, noset: D.noset, late: D.late, cut: D.cut, jobs: jobs.length,
         gapMed: n ? g[n >> 1] : 0, gap95: n ? g[Math.floor(n * 0.95)] : 0, gapMax: n ? g[n - 1] : 0,
         level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
-      D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, gaps: [] };
+      D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
       return r;
     },
     net: function () { return net; }
