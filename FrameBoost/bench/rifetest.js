@@ -44,9 +44,9 @@ const srv = http.createServer((q, r) => {
       const o = new Float32Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, o); gl.deleteFramebuffer(fb); return o;
     };
     const sync = () => { const o = new Float32Array(4); const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, net.out.flow, 0); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, o); gl.deleteFramebuffer(fb); };
-    net.load(0, ta, W, H, false); net.load(1, tb, W, H, false); net.run(0.5); sync();
+    net.runAll(ta, tb, 0.5); sync();
     const times = [];
-    for (let i = 0; i < REP; i++) { const t0 = performance.now(); net.load(0, ta, W, H, false); net.load(1, tb, W, H, false); net.run(0.5); sync(); times.push(performance.now() - t0); }
+    for (let i = 0; i < REP; i++) { const t0 = performance.now(); net.runAll(ta, tb, 0.5); sync(); times.push(performance.now() - t0); }
     const fl = read(net.out.flow), mk = read(net.out.mask);
     const rf = new Float32Array(await get('/ref_flow.bin')), rm = new Float32Array(await get('/ref_mask.bin'));
     let ef = 0, efm = 0, em = 0, n = W * H;
