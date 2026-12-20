@@ -56,6 +56,10 @@
   var srcCount = 0, outCount = 0, statT0 = 0, blackCount = 0, lastVfc = 0, lastTime = -1;
   var lastRaf = 0, minFrameMs = 1e9, lateCount = 0, rafCount = 0, perfT0 = 0;
   var container = null, containerCss = '', videoCss = '', subEl = null, subTimer = 0, lastSub = '';
+  var backdrop = null, osdEl = null, osdOn = true, fillMode = false, fitBtn = null, osdBtn = null;
+  var interpCount = 0, cutCount = 0, cutTotal = 0, flowMs = 0, flowN = 0;
+  var targetFps = 120, lastDraw = 0, targetBtn = null;
+  var TARGETS = [120, 144, 90, 60];
 
   function bridge() { return window.FBAndroid; }
   function toast(m) { try { if (bridge()) bridge().toast(m); } catch (e) {} }
@@ -65,6 +69,8 @@
     if (qualityMode !== 'auto' && !PRESETS[qualityMode]) qualityMode = 'auto';
   }
   function saveQuality() { try { if (bridge()) bridge().setPref('quality', qualityMode); } catch (e) {} }
+  function getPref(k) { try { return bridge() ? bridge().getPref(k) : ''; } catch (e) { return ''; } }
+  function setPref(k, v) { try { if (bridge()) bridge().setPref(k, v); } catch (e) {} }
   function activePreset() { return qualityMode === 'auto' ? autoLevel : qualityMode; }
 
   // ---------------------------------------------------------------- 셰이더
@@ -421,10 +427,13 @@
 
     if (cut) {
       segDur = 0;
+      cutCount++;
+      cutTotal++;
       return;
     }
     segDur = md;
     gShift = [gm[0] / thumbW, gm[1] / thumbH];
+    var t0 = performance.now();
     computeFlow(cur, next, flowABFbo, gShift);
     computeFlow(next, cur, flowBAFbo, [-gShift[0], -gShift[1]]);
 
@@ -436,6 +445,8 @@
     gl.uniform1i(U(P.mask, 'FB'), 1);
     gl.uniform2f(U(P.mask, 'tx'), 1 / capW, 1 / capH);
     draw();
+    flowMs += performance.now() - t0;
+    flowN++;
   }
 
   function computeFlow(a, b, outFbo, gs) {
@@ -499,18 +510,24 @@
 
     var inSeg = interpOn && cur >= 0 && next >= 0 && segDur > 0 && now >= segStart && now - segStart < segDur;
     var waiting = interpOn && cur >= 0 && next >= 0 && segDur > 0 && now < segStart;
-    if (inSeg || waiting || dirty || wasSeg) {
+    // 목표 fps보다 화면 주사율이 높으면 그만큼 건너뛴다
+    var tooSoon = inSeg && !dirty && now - lastDraw < 1000 / targetFps - 2;
+    if ((inSeg || waiting || dirty || wasSeg) && !tooSoon) {
+      lastDraw = now;
       dirty = false;
       wasSeg = inSeg || waiting;
       render(inSeg, waiting, now);
       outCount++;
+      if (inSeg) interpCount++;
     }
 
     trackPerformance(ts, inSeg);
 
     if (now - statT0 >= 1000) {
-      if (statsEl) statsEl.textContent = '원본 ' + srcCount + ' / 출력 ' + outCount + 'fps';
-      srcCount = 0; outCount = 0; statT0 = now;
+      var line = '원본 ' + srcCount + ' / 출력 ' + outCount + 'fps';
+      if (statsEl) statsEl.textContent = line;
+      updateOsd();
+      srcCount = 0; outCount = 0; interpCount = 0; cutCount = 0; flowMs = 0; flowN = 0; statT0 = now;
     }
   }
 
@@ -547,7 +564,7 @@
     if (cur < 0 || !capW) return;
 
     var va = capW / capH, oa = W / H, vw, vh;
-    if (va > oa) { vw = W; vh = Math.round(W / va); } else { vh = H; vw = Math.round(H * va); }
+    if ((va > oa) !== fillMode) { vw = W; vh = Math.round(W / va); } else { vh = H; vw = Math.round(H * va); }
     gl.viewport(Math.floor((W - vw) / 2), Math.floor((H - vh) / 2), vw, vh);
 
     if (next < 0) {
@@ -633,12 +650,58 @@
     });
     updateQualityLabel();
     ui.appendChild(qualityBtn);
+    fitBtn = button(fillMode ? '화면: 채우기' : '화면: 맞춤', function () {
+      fillMode = !fillMode;
+      setPref('fill', fillMode ? '1' : '0');
+      fitBtn.textContent = fillMode ? '화면: 채우기' : '화면: 맞춤';
+      dirty = true;
+    });
+    ui.appendChild(fitBtn);
+    targetBtn = button('목표 ' + targetFps + 'fps', function () {
+      targetFps = TARGETS[(TARGETS.indexOf(targetFps) + 1) % TARGETS.length];
+      setPref('target', String(targetFps));
+      applyRefresh();
+      targetBtn.textContent = '목표 ' + targetFps + 'fps';
+    });
+    ui.appendChild(targetBtn);
+    osdBtn = button(osdOn ? '정보 ON' : '정보 OFF', function () {
+      osdOn = !osdOn;
+      setPref('osd', osdOn ? '1' : '0');
+      osdBtn.textContent = osdOn ? '정보 ON' : '정보 OFF';
+      updateOsd();
+    });
+    ui.appendChild(osdBtn);
     ui.appendChild(button('나가기', function () { FB.stop(); }));
     statsEl = document.createElement('span');
     statsEl.style.cssText = 'all:initial;font:13px sans-serif;color:#ccc;margin-left:8px;';
     ui.appendChild(statsEl);
     document.documentElement.appendChild(ui);
   }
+
+  /** 보간 상태를 화면 모서리에 항상 표시 */
+  function buildOsd() {
+    osdEl = document.createElement('div');
+    osdEl.style.cssText = 'all:initial;position:fixed;left:12px;top:12px;z-index:2147483647;pointer-events:none;' +
+      'font:12px/1.5 monospace;color:#fff;background:rgba(0,0,0,0.55);padding:6px 10px;border-radius:6px;' +
+      'white-space:pre;display:none;';
+    document.documentElement.appendChild(osdEl);
+  }
+
+  function updateOsd() {
+    if (!osdEl) return;
+    if (!osdOn) { osdEl.style.display = 'none'; return; }
+    var q = qualityMode === 'auto' ? '자동(' + PRESETS[autoLevel].name + ')' : PRESETS[qualityMode].name;
+    var state = !interpOn ? '보간 OFF' : (interpCount > 0 ? '보간 동작 중' : '대기(움직임 없음)');
+    osdEl.textContent =
+      state + '\n' +
+      '원본 ' + srcCount + 'fps -> 출력 ' + outCount + 'fps (보간 ' + interpCount + ')\n' +
+      '화면 ' + (minFrameMs < 1e8 ? Math.round(1000 / minFrameMs) : '-') + 'Hz | 목표 ' + targetFps + 'fps\n' +
+      '품질 ' + q + ' | 계산 ' + (flowN ? (flowMs / flowN).toFixed(1) : '-') + 'ms\n' +
+      '장면전환 건너뜀 ' + cutTotal + (capW ? ' | 영상 ' + capW + 'x' + capH : '');
+    osdEl.style.display = 'block';
+  }
+
+  function applyRefresh() { try { if (bridge()) bridge().setRefresh(targetFps); } catch (e) {} }
 
   function updatePlay() { if (playBtn) playBtn.textContent = video.paused ? '재생' : '일시정지'; }
 
@@ -692,6 +755,10 @@
    * 안 되면 페이지 전체를 덮는 방식으로 대신한다.
    */
   function placeCanvas() {
+    backdrop = document.createElement('div');
+    backdrop.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
+      'z-index:2147483645;background:#000;display:block;';
+    document.documentElement.appendChild(backdrop);
     container = findContainer(video);
     if (container) {
       containerCss = container.style.cssText;
@@ -700,7 +767,7 @@
         'width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;' +
         'z-index:2147483646 !important;margin:0 !important;transform:none !important;background:#000 !important;';
       video.style.cssText += ';width:100% !important;height:100% !important;object-fit:contain !important;';
-      canvas.style.cssText = 'all:initial;position:absolute;left:0;top:0;width:100%;height:100%;' +
+      canvas.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
         'background:#000;touch-action:manipulation;display:block;';
       video.insertAdjacentElement('afterend', canvas);
       var r = container.getBoundingClientRect();
@@ -841,8 +908,16 @@
       FB.stop();
       return;
     }
+    osdOn = getPref('osd') !== '0';
+    fillMode = getPref('fill') === '1';
+    targetFps = parseInt(getPref('target'), 10) || 120;
+    if (TARGETS.indexOf(targetFps) < 0) targetFps = 120;
+    applyRefresh();
+    cutTotal = 0;
     buildUi();
     buildSubtitles();
+    buildOsd();
+    updateOsd();
     resize();
     window.addEventListener('resize', resize);
 
@@ -868,6 +943,9 @@
     window.removeEventListener('resize', resize);
     clearTimeout(hideTimer);
     clearInterval(subTimer);
+    if (backdrop && backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+    if (osdEl && osdEl.parentNode) osdEl.parentNode.removeChild(osdEl);
+    backdrop = null; osdEl = null;
     if (subEl && subEl.parentNode) subEl.parentNode.removeChild(subEl);
     subEl = null;
     restoreContainer();
@@ -877,7 +955,7 @@
     }
     if (canvas && canvas.parentNode) canvas.parentNode.removeChild(canvas);
     if (ui && ui.parentNode) ui.parentNode.removeChild(ui);
-    gl = null; canvas = null; ui = null; statsEl = null; qualityBtn = null; capW = capH = 0;
+    gl = null; canvas = null; ui = null; statsEl = null; qualityBtn = null; fitBtn = null; osdBtn = null; capW = capH = 0;
     setMode(false);
   };
 

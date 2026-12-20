@@ -217,6 +217,11 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void setRefresh(int fps) {
+            runOnUiThread(() -> applyRefreshRate(fps));
+        }
+
+        @JavascriptInterface
         public void toast(String msg) {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
         }
@@ -241,22 +246,30 @@ public class MainActivity extends Activity {
                 : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
     }
 
-    /** 이 앱 화면에서는 기기가 지원하는 가장 높은 주사율(예: 144Hz)을 요청 */
+    /** 저장된 목표 fps(기본 120)에 맞는 화면 주사율을 요청 */
     private void preferHighRefreshRate() {
+        int fps = 120;
+        try { fps = Integer.parseInt(prefs.getString("js:target", "120")); } catch (Exception ignored) { }
+        applyRefreshRate(fps);
+    }
+
+    /** 같은 해상도의 화면 모드 중 목표 이상이면서 가장 가까운 주사율(없으면 가장 높은 것)을 고른다. */
+    private void applyRefreshRate(int fps) {
         try {
             Display display = getDisplay();
             if (display == null) return;
             Display.Mode cur = display.getMode();
-            Display.Mode best = cur;
+            Display.Mode atLeast = null, highest = cur;
             for (Display.Mode m : display.getSupportedModes()) {
-                if (m.getPhysicalWidth() == cur.getPhysicalWidth()
-                        && m.getPhysicalHeight() == cur.getPhysicalHeight()
-                        && m.getRefreshRate() > best.getRefreshRate()) {
-                    best = m;
-                }
+                if (m.getPhysicalWidth() != cur.getPhysicalWidth() || m.getPhysicalHeight() != cur.getPhysicalHeight()) continue;
+                if (m.getRefreshRate() > highest.getRefreshRate()) highest = m;
+                if (m.getRefreshRate() >= fps - 0.5f
+                        && (atLeast == null || m.getRefreshRate() < atLeast.getRefreshRate())) atLeast = m;
             }
+            Display.Mode pick = atLeast != null ? atLeast : highest;
             WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.preferredDisplayModeId = best.getModeId();
+            lp.preferredDisplayModeId = pick.getModeId();
+            lp.preferredRefreshRate = pick.getRefreshRate();
             getWindow().setAttributes(lp);
         } catch (Exception ignored) { }
     }
