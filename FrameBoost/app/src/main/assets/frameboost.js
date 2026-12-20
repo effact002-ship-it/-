@@ -31,7 +31,8 @@
   var BLACK_FRAMES = 30;
   var SCENE_CUT = 45;       // 화면 이동 보정 후에도 평균 차이가 이보다 크면 장면 전환
   var GLOBAL_SEARCH = 10;
-  var NSLOT = 8, NSET = 3;
+  var NSLOT = 12, NSET = 6;
+  var MAX_LATENCY = 160;
   var TARGETS = [120, 144, 90, 60];
 
   var PRESETS = {
@@ -52,7 +53,7 @@
   var running = false, interpOn = true;
   var video = null, canvas = null, gl = null, P = {}, raf = 0, vfc = 0;
   var qualityMode = 'auto', autoLevel = 'balanced', targetFps = 120, fillMode = false, osdOn = true;
-  var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, levels = 1;
+  var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
   var slots = [], sets = [], pending = [], pairs = [], lastDistinct = -1;
   var lumaFbo = null, thumbBuf = null;
   var lvTex = [], lvFbo = [], lvW = [], lvH = [];
@@ -60,7 +61,7 @@
   var dirty = true, lastDraw = 0, lastVfc = 0, lastTime = -1, blackCount = 0;
   // 통계
   var srcCount = 0, outCount = 0, interpCount = 0, rafCount = 0, cutTotal = 0, statT0 = 0;
-  var minFrameMs = 1e9, lastRaf = 0, slowSecs = 0, rafPerSec = 0, slowHint = false;
+  var minFrameMs = 1e9, lastRaf = 0, slowSecs = 0, fastSecs = 0, coolDown = 0, rafPerSec = 0, slowHint = false;
 
   function bridge() { return window.FBAndroid; }
   function toast(m) { try { if (bridge()) bridge().toast(m); } catch (e) {} }
@@ -321,6 +322,8 @@
     thumbW = Math.max(1, lumaW >> THUMB_LEVEL);
     thumbH = Math.max(1, lumaH >> THUMB_LEVEL);
     thumbBuf = new Uint8Array(thumbW * thumbH * 4);
+    maskW = Math.max(1, capW >> 1);
+    maskH = Math.max(1, capH >> 1);
     var i;
     for (i = 0; i < NSLOT; i++) {
       var pbo = gl.createBuffer();
@@ -344,7 +347,7 @@
     for (i = 0; i < NSET; i++) {
       var ab = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
       var ba = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
-      var mk = newTex(1, gl.RGBA8, capW, capH, gl.LINEAR);
+      var mk = newTex(1, gl.RGBA8, maskW, maskH, gl.LINEAR);
       sets.push({ ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk) });
     }
     resetTimeline();
@@ -500,7 +503,7 @@
     // 지연(L): 최근 그림 간격 중 가장 긴 것 + 여유. 늘어날 땐 바로, 줄어들 땐 천천히.
     recentDur.push(dur);
     if (recentDur.length > 16) recentDur.shift();
-    var want = Math.min(200, Math.max(60, Math.max.apply(null, recentDur) + 30));
+    var want = Math.min(MAX_LATENCY, Math.max(60, Math.max.apply(null, recentDur) + 30));
     latency = want > latency ? want : latency * 0.97 + want * 0.03;
 
     var set = cut ? -1 : freeSet();
@@ -555,7 +558,7 @@
 
   function computeMask(a, b, st) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, st.maskFbo);
-    gl.viewport(0, 0, capW, capH);
+    gl.viewport(0, 0, maskW, maskH);
     gl.useProgram(P.mask);
     bind(0, slots[a].tex); bind(1, slots[b].tex);
     gl.uniform1i(U(P.mask, 'FA'), 0);
@@ -650,15 +653,23 @@
     var hz = minFrameMs < 1e8 ? 1000 / minFrameMs : 60;
     var playingAnim = !video.paused && pairs.length > 0;
     if (playingAnim && rafPerSec < hz * 0.7) slowSecs++; else slowSecs = 0;
+    if (playingAnim && rafPerSec >= hz * 0.92) fastSecs++; else fastSecs = 0;
+    if (coolDown > 0) coolDown--;
     slowHint = false;
+    var i = ORDER.indexOf(autoLevel);
     if (slowSecs >= 2) {
       if (qualityMode === 'auto') {
-        var i = ORDER.indexOf(autoLevel);
-        if (i < ORDER.length - 1) { autoLevel = ORDER[i + 1]; updateLabels(); }
+        if (i < ORDER.length - 1) { autoLevel = ORDER[i + 1]; updateLabels(); coolDown = 20; }
         slowSecs = 0;
       } else {
         slowHint = true;
       }
+    } else if (qualityMode === 'auto' && fastSecs >= 6 && coolDown === 0 && i > 0) {
+      // 여유가 있으면 한 단계 올려 본다(다시 버벅이면 내려가고 20초간 유지)
+      autoLevel = ORDER[i - 1];
+      updateLabels();
+      fastSecs = 0;
+      coolDown = 8;
     }
     updateOsd(hz);
     if (timeLabel && !seeking) updateSeek();
