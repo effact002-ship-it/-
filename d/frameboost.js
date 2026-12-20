@@ -681,7 +681,7 @@
     var set = cut ? -1 : freeSet();
     if (cut) D.cut++; else if (set < 0) D.noset++;
     if (!cut && set >= 0) {
-      if (net) { runNet(a, b, sets[set], set); }
+      if (net) { runNet(a, b, sets[set], set, A.disp + latency); }
       else {
       sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
@@ -740,7 +740,7 @@
         lines.push('선택: ' + (best === 'ubo' ? '버퍼' : '텍스처'));
         benchText = lines.join('\n'); benchUntil = performance.now() + 30000;
         net.key = [null, null];
-        for (var q = 0; q < pairs.length; q++) { var p = pairs[q]; if (p.set >= 0 && !sets[p.set].nn) runNet(p.a, p.b, sets[p.set], p.set); }
+        for (var q = 0; q < pairs.length; q++) { var p = pairs[q]; if (p.set >= 0 && !sets[p.set].nn) runNet(p.a, p.b, sets[p.set], p.set, p.start); }
         updateOsd();
       } catch (e) { toast('측정 실패: ' + (e.message || e)); }
     }, 50);
@@ -762,9 +762,16 @@
   }
 
   /** 신경망 작업을 대기열에 넣는다(실제 계산은 runJobs가 프레임마다 나눠서) */
-  function runNet(a, b, st, setIdx) {
+  function runNet(a, b, st, setIdx, deadline) {
     st.nn = false;
-    if (jobs.length >= MAX_JOBS) { D.skip++; return; } // 밀려 있으면 쌓지 않음(어차피 늦게 끝나 버려질 계산)
+    // 마감 전에 못 끝낼 작업은 넣지 않는다(어차피 버려질 계산이 GPU를 잡아먹어 화면이 느려짐).
+    // 처리 능력 = 프레임당 단계 수(batchCap) x 초당 프레임
+    if (deadline && rafPerSec > 0 && jobs.length) {
+      var remain = 0;
+      for (var q = 0; q < jobs.length; q++) remain += jobs[q].job.steps.length - jobs[q].job.i;
+      var cap = batchCap * rafPerSec / 1000, need = remain + 62;
+      if (need > cap * (deadline - performance.now()) * 0.9) { D.skip++; return; }
+    }
     if (st.nw !== nnW || st.nh !== nnH) {
       // 품질 단계가 바뀐 뒤 처음 쓰는 칸: 새 크기로 다시 만든다(이미 계산된 다른 칸은 옛 크기 그대로 써도 됨)
       gl.deleteTexture(st.nflow); gl.deleteTexture(st.nmask);
@@ -788,7 +795,7 @@
     // 아직 계산이 안 끝난 구간은 새 크기로 다시 계산
     for (var i = 0; i < pairs.length; i++) {
       var p = pairs[i];
-      if (p.set >= 0 && !sets[p.set].nn) runNet(p.a, p.b, sets[p.set], p.set);
+      if (p.set >= 0 && !sets[p.set].nn) runNet(p.a, p.b, sets[p.set], p.set, p.start);
     }
   }
 
