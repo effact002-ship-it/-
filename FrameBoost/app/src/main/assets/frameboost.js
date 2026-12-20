@@ -59,6 +59,7 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
+  var stepCap = 12, smoothRun = 0, lastSteps = 0, lastDt = 0;
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '';
@@ -653,10 +654,9 @@
     latency = want > latency ? want : latency * 0.97 + want * 0.03;
 
     var set = cut ? -1 : freeSet();
-    if (!cut && set >= 0 && net) {
-      runNet(a, b, sets[set], set);
-    } else if (!cut && set >= 0) {
-      sets[set].nn = false;
+    if (!cut && set >= 0) {
+      // 신경망 모드여도 가벼운 기본 엔진 결과를 예비로 만들어 둔다(신경망이 제때 못 끝나면 이걸로 보간)
+      if (net) runNet(a, b, sets[set], set); else sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
       computeFlow(a, b, sets[set].abFbo, gs);
       computeFlow(b, a, sets[set].baFbo, [-gs[0], -gs[1]]);
@@ -727,7 +727,11 @@
       var frames = pr ? Math.max(1, (pr.start - now) / frameMs - 1) : 1;
       budget = Math.max(budget, Math.ceil(remain / frames));
     }
-    budget = Math.max(2, Math.min(budget, 80));
+    // 직전 프레임이 늦었으면 프레임당 단계 수를 줄이고, 계속 매끄러우면 조금씩 늘린다
+    if (lastDt > frameMs * 1.6 && lastSteps > 2) { stepCap = Math.max(2, Math.floor(stepCap * 0.7)); smoothRun = 0; }
+    else if (lastDt < frameMs * 1.25 && ++smoothRun >= 8) { stepCap = Math.min(400, Math.ceil(stepCap * 1.3)); smoothRun = 0; }
+    budget = Math.max(1, Math.min(budget, stepCap));
+    lastSteps = budget;
     try {
       while (budget > 0 && jobs.length) {
         var j = jobs[0];
@@ -870,6 +874,7 @@
     var now = performance.now();
     rafCount++;
     if (lastRaf) { var dtf = ts - lastRaf; if (dtf > 2 && dtf < minFrameMs) minFrameMs = dtf; }
+    lastDt = lastRaf ? ts - lastRaf : 0;
     lastRaf = ts;
 
     if (!video.paused && now - lastVfc > 300 && video.currentTime !== lastTime) {
@@ -916,10 +921,8 @@
     var t = (now - p.start) / (p.end - p.start);
     var st = sets[p.set];
     if (net && st.nflow && !st.nn) {
-      // 신경망 계산이 제때 못 끝남: 원본 그림으로(끊김 없이)
+      // 신경망 계산이 제때 못 끝남: 예비(기본 엔진) 보간으로
       if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; }
-      blit(t < 0.5 ? p.a : p.b);
-      return;
     }
     if (st.nn) {
       gl.useProgram(P.nn);
@@ -963,7 +966,7 @@
     if (net) {
       var capNow = audioOn() ? lookCap : 300;
       if (nnMissSec > 0) { if (nnBoost < capNow) nnBoost = Math.min(capNow, nnBoost + 60); else nnBusy = true; }
-      else if (nnBoost > 0) nnBoost = Math.max(0, nnBoost - 5);
+      else if (nnBoost > 0) nnBoost = Math.max(0, nnBoost - 15);
       nnMissSec = 0;
     }
     updateAudioDelay();
