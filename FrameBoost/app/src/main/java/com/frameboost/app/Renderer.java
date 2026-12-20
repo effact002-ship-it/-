@@ -1,9 +1,6 @@
 package com.frameboost.app;
 
 import android.graphics.SurfaceTexture;
-import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
-import android.media.projection.MediaProjection;
 import android.opengl.EGL14;
 import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
@@ -24,30 +21,28 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 화면 캡처 -> 움직임(광학 흐름) 계산 -> 중간 프레임 합성 -> 오버레이에 출력.
+ * 영상 프레임 입력 -> 움직임(광학 흐름) 계산 -> 중간 프레임 합성 -> 화면 출력.
  *
  * 흐름
- *  1) 캡처 프레임이 오면 RGBA 텍스처로 복사하고, 1/4 크기 밝기(luma) 텍스처와 밉맵을 만든다.
- *  2) 아주 작은 썸네일을 읽어 직전 프레임과 같은지(애니의 같은 그림 반복) 판별한다.
+ *  1) 플레이어가 입력 Surface로 프레임을 보내면 RGBA 텍스처로 복사하고, 1/4 크기 밝기 텍스처와 밉맵을 만든다.
+ *  2) 아주 작은 썸네일로 직전 그림과 같은지(애니의 같은 그림 반복) 판별한다.
  *  3) 새 그림이면 직전 그림 -> 새 그림 사이의 움직임을 GPU 블록 매칭으로 계산한다.
- *  4) 디스플레이 주사율마다 두 그림 사이의 시점 t를 계산해 중간 프레임을 그린다.
- *     (한 구간만큼 늦게 보여주는 대신, 미래 프레임을 알고 있으니 정확하게 보간된다)
+ *  4) 디스플레이 주사율마다 두 그림 사이 시점 t의 중간 프레임을 그린다.
+ *     (그림 한 장 간격만큼 늦게 보여주는 대신, 다음 그림을 알고 있으니 정확하게 보간된다)
  */
 public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnFrameAvailableListener {
 
     public interface Listener {
+        void onInputSurface(Surface s);
         void onStats(int srcFps, int outFps);
-        void onBlackCapture();
         void onError(String msg);
     }
 
     private static final String TAG = "FrameBoost";
-    private static final long MAX_INTERVAL_NS = 150_000_000L; // 이보다 길게 멈췄다 바뀌면 보간 안 함
+    private static final long MAX_INTERVAL_NS = 150_000_000L; // 이보다 길게 멈췄다 바뀌면(일시정지, 탐색) 바로 전환
     private static final float DUP_THRESHOLD = 0.8f;          // 썸네일 평균 차이(0~255)
     private static final int THUMB_LEVEL = 3;                 // luma(1/4)의 3단계 밉 = 원본의 1/32
     private static final float OCCLUSION = 0.15f;
-    private static final long IDLE_NS = 1_000_000_000L;
-    private static final int BLACK_FRAMES = 20;            // 연속으로 검게 캡처되면 투명 모드
 
     private final HandlerThread thread = new HandlerThread("FrameBoostGL");
     private Handler gl;
@@ -55,11 +50,10 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
 
     private final Surface outSurface;
     private int outW, outH;
-    private final MediaProjection mp;
-    private final int capW, capH, dpi, maxFps;
+    private final int maxFps;
     private final Listener listener;
 
-    volatile boolean active = false; // 표시를 눌러 켜기 전까지는 투명
+    volatile boolean interpolate = true;
     private boolean running = false;
 
     // EGL
@@ -72,7 +66,7 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
     private int oesTex;
     private SurfaceTexture st;
     private Surface stSurface;
-    private VirtualDisplay vd;
+    private int capW, capH; // 영상 크기 (0이면 아직 모름)
     private final int[] frameTex = new int[3], frameFbo = new int[3], lumaTex = new int[3];
     private int lumaFbo;
     private int lumaW, lumaH;
@@ -87,17 +81,14 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
     private int cur = -1, next = -1;
     private long lastArrival, segStart, segDur;
     private long lastRender, statT0;
-    private int srcCount, outCount, blackCount;
+    private int srcCount, outCount;
+    private boolean dirty = true;
+    private boolean wasInSegment = false;
 
-    public Renderer(Surface out, int w, int h, MediaProjection mp, int capW, int capH, int dpi,
-                    int maxFps, Listener l) {
+    public Renderer(Surface out, int w, int h, int maxFps, Listener l) {
         this.outSurface = out;
         this.outW = w;
         this.outH = h;
-        this.mp = mp;
-        this.capW = capW;
-        this.capH = capH;
-        this.dpi = dpi;
         this.maxFps = maxFps;
         this.listener = l;
     }
@@ -117,7 +108,19 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
     }
 
     public void resize(int w, int h) {
-        gl.post(() -> { outW = w; outH = h; });
+        gl.post(() -> { outW = w; outH = h; dirty = true; });
+    }
+
+    public void setVideoSize(int w, int h) {
+        gl.post(() -> {
+            try {
+                allocate(w, h);
+            } catch (Throwable e) {
+                Log.e(TAG, "allocate failed", e);
+                String msg = String.valueOf(e.getMessage());
+                main.post(() -> listener.onError(msg));
+            }
+        });
     }
 
     public void release() {
@@ -148,6 +151,36 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         progInterp = program(VS, FS_INTERP);
         progBlit = program(VS, FS_BLIT);
 
+        int[] t = new int[1];
+        GLES30.glGenTextures(1, t, 0);
+        oesTex = t[0];
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR);
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
+
+        st = new SurfaceTexture(oesTex);
+        st.setOnFrameAvailableListener(this, gl);
+        stSurface = new Surface(st);
+
+        try {
+            outSurface.setFrameRate(maxFps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        } catch (Throwable ignored) { }
+
+        running = true;
+        Choreographer.getInstance().postFrameCallback(this);
+        Surface s = stSurface;
+        main.post(() -> listener.onInputSurface(s));
+    }
+
+    /** 영상 크기에 맞춰 작업용 텍스처를 만든다. 크기가 바뀌면 다시 만든다. */
+    private void allocate(int w, int h) {
+        if (w == capW && h == capH) return;
+        freeFrameResources();
+        capW = w;
+        capH = h;
+
         lumaW = Math.max(1, capW / 4);
         lumaH = Math.max(1, capH / 4);
         int lumaLevels = 1 + (int) Math.floor(Math.log(Math.max(lumaW, lumaH)) / Math.log(2));
@@ -174,28 +207,20 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         flowSmoothTex = newTex(1, GLES30.GL_RGBA16F, fineW, fineH, GLES30.GL_LINEAR);
         flowSmoothFbo = newFbo(flowSmoothTex);
 
-        int[] t = new int[1];
-        GLES30.glGenTextures(1, t, 0);
-        oesTex = t[0];
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR);
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
+        cur = -1;
+        next = -1;
+        dirty = true;
+    }
 
-        st = new SurfaceTexture(oesTex);
-        st.setDefaultBufferSize(capW, capH);
-        st.setOnFrameAvailableListener(this, gl);
-        stSurface = new Surface(st);
-        vd = mp.createVirtualDisplay("FrameBoost", capW, capH, dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, stSurface, null, null);
-
-        try {
-            outSurface.setFrameRate(maxFps, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-        } catch (Throwable ignored) { }
-
-        running = true;
-        Choreographer.getInstance().postFrameCallback(this);
+    private void freeFrameResources() {
+        if (capW == 0) return;
+        int[] tex = {frameTex[0], frameTex[1], frameTex[2], lumaTex[0], lumaTex[1], lumaTex[2],
+                flowCoarseTex, flowFineTex, flowSmoothTex};
+        int[] fbo = {frameFbo[0], frameFbo[1], frameFbo[2], lumaFbo, flowCoarseFbo, flowFineFbo, flowSmoothFbo};
+        GLES30.glDeleteTextures(tex.length, tex, 0);
+        GLES30.glDeleteFramebuffers(fbo.length, fbo, 0);
+        capW = 0;
+        capH = 0;
     }
 
     private void setupEgl() {
@@ -221,7 +246,6 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
     private void cleanup() {
         running = false;
         try { Choreographer.getInstance().removeFrameCallback(this); } catch (Throwable ignored) { }
-        if (vd != null) { vd.release(); vd = null; }
         if (st != null) { st.setOnFrameAvailableListener(null); st.release(); st = null; }
         if (stSurface != null) { stSurface.release(); stSurface = null; }
         if (dpy != null) {
@@ -234,13 +258,15 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         }
     }
 
-    // ------------------------------------------------------------------ 캡처 프레임 처리
+    // ------------------------------------------------------------------ 입력 프레임 처리
 
     @Override
     public void onFrameAvailable(SurfaceTexture s) {
         if (!running) return;
         try {
-            processFrame();
+            st.updateTexImage(); // 크기를 몰라도 버퍼는 반드시 소비해야 디코더가 멈추지 않는다
+            st.getTransformMatrix(stMat);
+            if (capW > 0) processFrame();
         } catch (Throwable e) {
             Log.e(TAG, "frame", e);
         }
@@ -252,8 +278,6 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
     }
 
     private void processFrame() {
-        st.updateTexImage();
-        st.getTransformMatrix(stMat);
         int w = writeSlot();
 
         // 1) OES -> RGBA 텍스처
@@ -278,23 +302,13 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lumaTex[w]);
         GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D);
 
-        // 3) 썸네일 읽기 (같은 그림 반복 판별 + 검은 화면 감지)
+        // 3) 썸네일 읽기 (같은 그림 반복 판별)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, lumaTex[w], THUMB_LEVEL);
         thumbBuf.position(0);
         GLES30.glReadPixels(0, 0, thumbW, thumbH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, thumbBuf);
         int n = thumbW * thumbH;
         byte[] th = thumbs[w];
-        long sum = 0;
-        for (int i = 0; i < n; i++) {
-            th[i] = thumbBuf.get(i * 4);
-            sum += th[i] & 0xff;
-        }
-
-        if (sum < n * 3L) {
-            if (++blackCount == BLACK_FRAMES) main.post(listener::onBlackCapture);
-        } else {
-            blackCount = 0;
-        }
+        for (int i = 0; i < n; i++) th[i] = thumbBuf.get(i * 4);
 
         int ref = next >= 0 ? next : cur;
         boolean distinct = true;
@@ -310,6 +324,7 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
     private void onDistinct(int w) {
         long now = System.nanoTime();
         srcCount++;
+        dirty = true;
         if (cur < 0) {
             cur = w;
             lastArrival = now;
@@ -321,7 +336,7 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         lastArrival = now;
         segStart = now;
         if (interval > MAX_INTERVAL_NS) {
-            segDur = 0; // 장면 정지 후 변화 / 일시정지 등은 바로 전환
+            segDur = 0;
         } else {
             segDur = interval;
             computeFlow(cur, next);
@@ -335,6 +350,7 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         GLES30.glUseProgram(progFlow);
         bind2D(0, lumaTex[a]);
         bind2D(1, lumaTex[b]);
+        bind2D(2, flowSmoothTex); // usePrev=0이라 읽지 않지만, 쓰는 중인 텍스처와 겹치지 않게 묶어 둔다
         u1i(progFlow, "A", 0);
         u1i(progFlow, "B", 1);
         u1i(progFlow, "prevFlow", 2);
@@ -344,8 +360,6 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         u1f(progFlow, "psz", 1.5f);
         u1i(progFlow, "usePrev", 0);
         u1f(progFlow, "lambda", 0.01f);
-        // usePrev=0이라 읽지 않지만, 쓰는 중인 텍스처와 겹치지 않게 다른 텍스처를 묶어 둔다
-        bind2D(2, flowSmoothTex);
         draw();
 
         // 세밀 단계: 1/8 해상도에서 ±2칸 보정
@@ -377,26 +391,47 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
 
         long minInterval = 1_000_000_000L / maxFps;
         if (frameTimeNanos - lastRender < minInterval - 2_000_000L) return;
+
+        boolean inSegment = interpolate && cur >= 0 && next >= 0 && segDur > 0
+                && System.nanoTime() - segStart < segDur;
+        if (!inSegment && !dirty && !wasInSegment) {
+            // 화면이 바뀔 게 없으면 그리지 않아 배터리 절약
+            reportStats(frameTimeNanos);
+            return;
+        }
         lastRender = frameTimeNanos;
+        dirty = false;
+        wasInSegment = inSegment; // 구간이 끝난 직후 한 번 더 그려 마지막 그림으로 맞춘다
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         GLES30.glViewport(0, 0, outW, outH);
+        GLES30.glClearColor(0f, 0f, 0f, 1f);
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
 
-        if (!active || cur < 0 || blackCount >= BLACK_FRAMES || System.nanoTime() - lastArrival > IDLE_NS) {
-            // 캡처가 없거나, 검게만 나오거나, 1초 넘게 화면 변화가 없으면 투명하게 두어 원래 화면이 그대로 보이게 한다
-            GLES30.glClearColor(0f, 0f, 0f, 0f);
-            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
-        } else if (next < 0) {
-            blit(cur);
-        } else {
-            float t = segDur <= 0 ? 1f : (System.nanoTime() - segStart) / (float) segDur;
-            if (t >= 1f) blit(next);
-            else interp(cur, next, Math.max(0f, t));
+        if (cur >= 0 && capW > 0) {
+            // 영상 비율 유지 (남는 부분은 검은 여백)
+            float va = capW / (float) capH, oa = outW / (float) outH;
+            int vw, vh;
+            if (va > oa) { vw = outW; vh = Math.round(outW / va); }
+            else { vh = outH; vw = Math.round(outH * va); }
+            GLES30.glViewport((outW - vw) / 2, (outH - vh) / 2, vw, vh);
+
+            if (next < 0) {
+                blit(cur);
+            } else if (!inSegment) {
+                blit(next);
+            } else {
+                float t = (System.nanoTime() - segStart) / (float) segDur;
+                interp(cur, next, Math.max(0f, Math.min(1f, t)));
+            }
         }
 
         EGL14.eglSwapBuffers(dpy, eglSurf);
         outCount++;
+        reportStats(frameTimeNanos);
+    }
 
+    private void reportStats(long frameTimeNanos) {
         if (frameTimeNanos - statT0 >= 1_000_000_000L) {
             int s = srcCount, o = outCount;
             srcCount = 0;
