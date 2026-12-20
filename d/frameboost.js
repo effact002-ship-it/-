@@ -61,6 +61,8 @@
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
   var allocNnW = 0, stepCap = 4, smoothRun = 0, lastSteps = 0, lastDt = 0, dts = [];
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
+  // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
+  var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, gaps: [] };
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '';
@@ -673,6 +675,7 @@
     }
 
     var set = cut ? -1 : freeSet();
+    if (cut) D.cut++; else if (set < 0) D.noset++;
     if (!cut && set >= 0) {
       if (net) { runNet(a, b, sets[set], set); }
       else {
@@ -687,8 +690,9 @@
     var start = A.disp + latency, end = B.disp + latency;
     var now = performance.now();
     if (pairs.length) start = Math.max(start, pairs[pairs.length - 1].end);
-    if (end <= now) { pairs = []; return; } // 너무 늦게 도착: 건너뜀
+    if (end <= now) { D.late++; pairs = []; return; } // 너무 늦게 도착: 건너뜀
     pairs.push({ a: a, b: b, set: set, start: start, end: end });
+    if (set >= 0) D.pairs++;
   }
 
   // ---------------------------------------------------------------- 신경망(RIFE 4.16 lite) 모드
@@ -912,6 +916,7 @@
 
     var tooSoon = !dirty && now - lastDraw < 1000 / targetFps - 2;
     if ((busy || dirty) && !tooSoon) {
+      if (lastDraw && busy) { D.gaps.push(now - lastDraw); if (D.gaps.length > 2000) D.gaps.shift(); }
       lastDraw = now;
       dirty = false;
       render(p, now);
@@ -942,11 +947,12 @@
     var st = sets[p.set];
     if (net && st.nflow && !st.nn) {
       // 신경망 계산이 제때 못 끝남: 깨지는 기본 엔진 대신 원본 그림
-      if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; }
+      if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; D.miss++; }
       blit(t < 0.5 ? p.a : p.b);
       return;
     }
     if (st.nn) {
+      if (!p.counted) { p.counted = true; D.ok++; }
       gl.useProgram(P.nn);
       bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.nflow); bind(3, st.nmask);
       gl.uniform1i(U(P.nn, 'FA'), 0); gl.uniform1i(U(P.nn, 'FB'), 1); gl.uniform1i(U(P.nn, 'NF'), 2); gl.uniform1i(U(P.nn, 'NM'), 3);
@@ -1548,6 +1554,19 @@
 
   // ---------------------------------------------------------------- 시험대용(앱 동작에는 사용 안 함)
   // 그림 두 장을 넣고 원하는 시점 t의 보간 결과를 받아 품질을 측정할 때 쓴다.
+  /** 시뮬레이터용 진단: 수치를 돌려주고 초기화 */
+  FB._debug = {
+    stats: function () {
+      var g = D.gaps.slice().sort(function (a, b) { return a - b; }), n = g.length;
+      var r = { pairs: D.pairs, ok: D.ok, miss: D.miss, noset: D.noset, late: D.late, cut: D.cut, jobs: jobs.length,
+        gapMed: n ? g[n >> 1] : 0, gap95: n ? g[Math.floor(n * 0.95)] : 0, gapMax: n ? g[n - 1] : 0,
+        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
+      D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, gaps: [] };
+      return r;
+    },
+    net: function () { return net; }
+  };
+
   FB._test = {
     setup: function (w, h, preset) {
       canvas = document.createElement('canvas');
