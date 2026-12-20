@@ -264,10 +264,14 @@
   Net.prototype.draw = function () { this.gl.drawArrays(this.gl.TRIANGLES, 0, 3); };
   Net.prototype.dims = function (p, name, T) { this.gl.uniform3i(this.U(p, name), T.w, T.h, T.cols); };
 
-  Net.prototype.conv = function (name, X, Y, act, Res) {
+  Net.prototype.conv = function (name, X, Y, act, Res, part, nparts) {
     var gl = this.gl, I = this.L[name], p = I.isT ? this.P.convt : this.P.conv, U = this.U.bind(this, p);
     gl.useProgram(p);
     this.target(Y.tex, Y.W, Y.H);
+    if (nparts > 1) {
+      var y0 = Math.floor(Y.H * part / nparts), y1 = Math.floor(Y.H * (part + 1) / nparts);
+      gl.enable(gl.SCISSOR_TEST); gl.scissor(0, y0, Y.W, y1 - y0);
+    }
     this.bind(0, this.wTex); gl.uniform1i(U('Wt'), 0);
     this.bind(1, X.tex); gl.uniform1i(U('X'), 1);
     if (!I.isT) {
@@ -280,22 +284,39 @@
     gl.uniform1i(U('wBase'), I.wBase);
     gl.uniform1i(U('bBase'), I.bBase);
     this.draw();
+    if (nparts > 1) gl.disable(gl.SCISSOR_TEST);
   };
 
-  /** 그림 k(0/1)에 원본 텍스처를 넣는 단계 i(0~4: 축소, 특징 4층) */
-  Net.prototype.loadStep = function (k, srcTex, i) {
-    var gl = this.gl;
-    if (i === 0) {
-      var p = this.P.pre;
+  /** 합성곱 한 층을 계산량에 맞춰 여러 단계로 쪼갠다(한 단계가 한 화면 프레임을 넘지 않게) */
+  Net.prototype.STEP_MAC = 16e6;
+  Net.prototype.convSteps = function (name, X, Y, act, Res) {
+    var self = this, I = this.L[name], macs = Y.W * Y.H * I.nIg * (I.isT ? 4 : 9) * 16;
+    var n = Math.max(1, Math.min(32, Math.ceil(macs / this.STEP_MAC))), out = [];
+    for (var k = 0; k < n; k++) (function (k) { out.push(function () { self.conv(name, X, Y, act, Res, k, n); }); })(k);
+    return out;
+  };
+
+  /** 그림 k(0/1)에 원본 텍스처를 넣는 단계들(축소, 특징 4층). kf()는 실행 시점의 칸 번호 */
+  Net.prototype.loadSteps = function (kf, srcTex) {
+    var self = this, out = [function () {
+      var gl = self.gl, p = self.P.pre, k = kf();
       gl.useProgram(p);
-      this.target(this.img[k].tex, this.size[0], this.size[1]);
-      this.bind(0, srcTex); gl.uniform1i(this.U(p, 'S'), 0);
-      gl.uniform2f(this.U(p, 'netSize'), this.size[0], this.size[1]);
-      this.draw();
-    } else if (i === 1) this.conv('/encode/cnn0', this.img[k], this.e1, true);
-    else if (i === 2) this.conv('/encode/cnn1', this.e1, this.e2, true);
-    else if (i === 3) this.conv('/encode/cnn2', this.e2, this.e1, true);
-    else this.conv('/encode/cnn3', this.e1, this.feat[k], false);
+      self.target(self.img[k].tex, self.size[0], self.size[1]);
+      self.bind(0, srcTex); gl.uniform1i(self.U(p, 'S'), 0);
+      gl.uniform2f(self.U(p, 'netSize'), self.size[0], self.size[1]);
+      self.draw();
+    }];
+    var lazy = function (name, Xf, Yf, act) {
+      // 칸 번호가 실행 시점에 정해지므로 텐서도 그때 고른다(쪼갠 수는 크기가 같아 미리 계산)
+      var I = self.L[name], Y0 = Yf(0), macs = Y0.W * Y0.H * I.nIg * (I.isT ? 4 : 9) * 16;
+      var n = Math.max(1, Math.min(32, Math.ceil(macs / self.STEP_MAC)));
+      for (var q = 0; q < n; q++) (function (q) { out.push(function () { var k = kf(); self.conv(name, Xf(k), Yf(k), act, null, q, n); }); })(q);
+    };
+    lazy('/encode/cnn0', function (k) { return self.img[k]; }, function () { return self.e1; }, true);
+    lazy('/encode/cnn1', function () { return self.e1; }, function () { return self.e2; }, true);
+    lazy('/encode/cnn2', function () { return self.e2; }, function () { return self.e1; }, true);
+    lazy('/encode/cnn3', function () { return self.e1; }, function (k) { return self.feat[k]; }, false);
+    return out;
   };
 
   /**
@@ -314,11 +335,10 @@
       st.needA = self.key[ka] !== keyA; st.needB = self.key[kb] !== keyB;
       self.key[ka] = keyA; self.key[kb] = keyB;
     }
-    function ld(which, i) { return function () { if (which === 0 ? st.needA : st.needB) self.loadStep(which === 0 ? st.ka : st.kb, which === 0 ? srcA : srcB, i); }; }
-    steps.push(function () { plan(); ld(0, 0)(); });
-    var i;
-    for (i = 1; i < 5; i++) steps.push(ld(0, i));
-    for (i = 0; i < 5; i++) steps.push(ld(1, i));
+    var la = this.loadSteps(function () { return st.ka; }, srcA), lb = this.loadSteps(function () { return st.kb; }, srcB), i;
+    steps.push(function () { plan(); if (st.needA) la[0](); });
+    for (i = 1; i < la.length; i++) (function (f) { steps.push(function () { if (st.needA) f(); }); })(la[i]);
+    for (i = 0; i < lb.length; i++) (function (f) { steps.push(function () { if (st.needB) f(); }); })(lb[i]);
     var cur = { v: 0 };
     for (var b = 0; b < 4; b++) this.blockSteps(b, st, t, cur, steps, b === 3 ? dstFlow : null, b === 3 ? dstMask : null);
     return { steps: steps, i: 0, done: function () { return this.i >= this.steps.length; } };
@@ -340,13 +360,14 @@
       gl.uniform2i(U('netSize'), w, h); gl.uniform1i(U('s'), B.s); gl.uniform1i(U('first'), first); gl.uniform1f(U('t'), t);
       self.draw();
     });
-    steps.push(function () { self.conv(pre + '/conv0/conv0.0/conv0.0.0', B.x, B.h1, true); });
-    steps.push(function () { self.conv(pre + '/conv0/conv0.1/conv0.1.0', B.h1, B.r0, true); });
-    for (var i = 0; i < 8; i++) (function (i) {
+    var add = function (arr) { for (var q = 0; q < arr.length; q++) steps.push(arr[q]); };
+    add(this.convSteps(pre + '/conv0/conv0.0/conv0.0.0', B.x, B.h1, true));
+    add(this.convSteps(pre + '/conv0/conv0.1/conv0.1.0', B.h1, B.r0, true));
+    for (var i = 0; i < 8; i++) {
       var a = i % 2 === 0 ? B.r0 : B.r1, c = i % 2 === 0 ? B.r1 : B.r0;
-      steps.push(function () { self.conv(pre + '/convblock/convblock.' + i + '/conv', a, c, true, a); });
-    })(i);
-    steps.push(function () { self.conv(pre + '/lastconv/lastconv.0', B.r0, B.ct, false); });
+      add(this.convSteps(pre + '/convblock/convblock.' + i + '/conv', a, c, true, a));
+    }
+    add(this.convSteps(pre + '/lastconv/lastconv.0', B.r0, B.ct, false));
     steps.push(function () {
       var gl = self.gl, pp = self.P.post, V = self.U.bind(self, pp), w = self.size[0], h = self.size[1], nxt = 1 - cur.v;
       gl.useProgram(pp);

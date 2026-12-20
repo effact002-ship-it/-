@@ -59,6 +59,7 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
+  var stepCap = 6, smoothRun = 0, lastSteps = 0, lastDt = 0;
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '';
@@ -653,10 +654,9 @@
     latency = want > latency ? want : latency * 0.97 + want * 0.03;
 
     var set = cut ? -1 : freeSet();
-    if (!cut && set >= 0 && net) {
-      runNet(a, b, sets[set], set);
-    } else if (!cut && set >= 0) {
-      sets[set].nn = false;
+    if (!cut && set >= 0) {
+      // 신경망 모드여도 가벼운 기본 엔진 결과를 예비로 만들어 둔다(신경망이 제때 못 끝나면 이걸로 보간)
+      if (net) runNet(a, b, sets[set], set); else sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
       computeFlow(a, b, sets[set].abFbo, gs);
       computeFlow(b, a, sets[set].baFbo, [-gs[0], -gs[1]]);
@@ -727,7 +727,11 @@
       var frames = pr ? Math.max(1, (pr.start - now) / frameMs - 1) : 1;
       budget = Math.max(budget, Math.ceil(remain / frames));
     }
-    budget = Math.max(2, Math.min(budget, 80));
+    // 직전 프레임이 늦었으면 프레임당 단계 수를 줄이고, 계속 매끄러우면 조금씩 늘린다
+    if (lastDt > frameMs * 1.45 && lastSteps > 1) { stepCap = Math.max(1, Math.floor(stepCap * 0.6)); smoothRun = 0; }
+    else if (lastDt < frameMs * 1.15 && ++smoothRun > 15) { stepCap = Math.min(80, stepCap + 1); smoothRun = 0; }
+    budget = Math.max(1, Math.min(budget, stepCap));
+    lastSteps = budget;
     try {
       while (budget > 0 && jobs.length) {
         var j = jobs[0];
@@ -870,6 +874,7 @@
     var now = performance.now();
     rafCount++;
     if (lastRaf) { var dtf = ts - lastRaf; if (dtf > 2 && dtf < minFrameMs) minFrameMs = dtf; }
+    lastDt = lastRaf ? ts - lastRaf : 0;
     lastRaf = ts;
 
     if (!video.paused && now - lastVfc > 300 && video.currentTime !== lastTime) {
@@ -916,10 +921,8 @@
     var t = (now - p.start) / (p.end - p.start);
     var st = sets[p.set];
     if (net && st.nflow && !st.nn) {
-      // 신경망 계산이 제때 못 끝남: 원본 그림으로(끊김 없이)
+      // 신경망 계산이 제때 못 끝남: 예비(기본 엔진) 보간으로
       if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; }
-      blit(t < 0.5 ? p.a : p.b);
-      return;
     }
     if (st.nn) {
       gl.useProgram(P.nn);
@@ -1249,6 +1252,36 @@
     subTimer = setInterval(updateSubtitles, 200);
   }
 
+  var SUB_SEL = '[class*="subtitle" i],[class*="caption" i],[class*="cue" i],[id*="subtitle" i],[id*="caption" i],' +
+    '[class*="srt" i],[class*="smi" i],[class*="jamak" i],.vjs-text-track-display,.jw-captions,.shaka-text-container';
+
+  /**
+   * 사이트가 직접 그리는 자막: 화면 밖으로 밀려났거나 내 화면(캔버스)에 가려졌을 때만 글자를 읽어 대신 보여준다.
+   * 제대로 보이고 있으면 겹치지 않게 빈 문자열.
+   */
+  function siteSubtitle() {
+    var root = container || document, els;
+    try { els = root.querySelectorAll(SUB_SEL); } catch (e) { return ''; }
+    var best = '', W = window.innerWidth, H = window.innerHeight;
+    for (var i = 0; i < els.length && i < 40; i++) {
+      var e = els[i];
+      if (e === subEl || (panel && panel.contains(e))) continue;
+      var t = (e.innerText || '').trim();
+      if (!t || t.length > 300 || t.length <= best.length) continue;
+      var cs = getComputedStyle(e);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || +cs.opacity === 0) continue;
+      var r = e.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      var shown = r.top >= 0 && r.bottom <= H && r.left >= 0 && r.right <= W;
+      if (shown) {
+        var top = document.elementFromPoint(Math.min(W - 1, Math.max(0, r.left + r.width / 2)), Math.min(H - 1, Math.max(0, r.top + r.height / 2)));
+        if (top && (e === top || e.contains(top))) continue; // 사이트 자막이 잘 보이는 중
+      }
+      best = t;
+    }
+    return best;
+  }
+
   function updateSubtitles() {
     if (!subEl || !video) return;
     var text = '', tracks = video.textTracks;
@@ -1261,6 +1294,7 @@
         if (tt) text += (text ? '\n' : '') + tt;
       }
     }
+    if (!text) text = siteSubtitle();
     if (text === lastSub) return;
     lastSub = text;
     subEl.textContent = text;
