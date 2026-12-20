@@ -79,6 +79,8 @@
   var minFrameMs = 1e9, lastRaf = 0, slowSecs = 0, fastSecs = 0, coolDown = 0, rafPerSec = 0, slowHint = false;
 
   function bridge() { return window.FBAndroid; }
+  /** 기기 화면이 실제로 도는 주사율(앱이 알려줌): 시스템이 60Hz로 묶는지 구분용 */
+  function curHzText() { try { var h = bridge() && bridge().getCurHz ? +bridge().getCurHz() : 0; return h ? ' | 기기 ' + Math.round(h) + 'Hz' : ''; } catch (e) { return ''; } }
   /** 기기 화면 주사율(앱이 알려줌). 없으면 지금까지 본 가장 짧은 프레임 간격으로 추정 */
   function displayHz() {
     var h = 0;
@@ -1201,7 +1203,7 @@
     osdEl.textContent =
       state + '\n' +
       '원본 ' + srcCount + 'fps -> 출력 ' + outCount + 'fps (보간 ' + interpCount + ')\n' +
-      '화면 갱신 ' + rafPerSec + '/' + Math.round(hz || 0) + 'Hz | 목표 ' + targetFps + 'fps\n' +
+      '화면 갱신 ' + rafPerSec + '/' + Math.round(hz || 0) + 'Hz | 목표 ' + targetFps + 'fps' + curHzText() + '\n' +
       '품질 ' + q + ' | 지연 ' + Math.round(latency) + 'ms\n' +
       (net ? '엔진 신경망 ' + nnW + 'x' + nnH + ' | 쌍 완료 ' + Math.round(nnMs) + 'ms | 대기 ' + jobs.length + '\n' +
         '미리 계산 +' + Math.round(nnBoost) + 'ms | 소리 ' + (audioOn() ? '맞춤 ' + Math.round(latency) + 'ms' : (audioState || '그대로')) + '\n'

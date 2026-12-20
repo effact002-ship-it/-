@@ -248,10 +248,38 @@ public class MainActivity extends Activity {
             return pickedHz;
         }
 
+        /** 기기 화면이 지금 실제로 도는 주사율(진단용) */
+        @JavascriptInterface
+        public float getCurHz() {
+            try {
+                Display d = getDisplay();
+                return d == null ? 0f : d.getRefreshRate();
+            } catch (Exception e) {
+                return 0f;
+            }
+        }
+
         @JavascriptInterface
         public void toast(String msg) {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
         }
+    }
+
+    /**
+     * 안드로이드 15(One UI 7)부터는 화면 요소마다 원하는 주사율을 내고 시스템이 그중에서 고른다.
+     * 앱 브라우저(WebView)는 보통(60Hz)으로 요청하는 경우가 있어, 높은 주사율을 직접 요청하고
+     * 창의 전력 절약용 자동 낮춤을 끈다. (컴파일 버전 34라 리플렉션으로 호출, 없는 기기는 무시)
+     */
+    private void forceHighFrameRate(float hz) {
+        try {
+            java.lang.reflect.Method m = android.view.View.class.getMethod("setRequestedFrameRate", float.class);
+            m.invoke(web, hz);
+            m.invoke(getWindow().getDecorView(), hz);
+        } catch (Throwable ignored) { }
+        try {
+            java.lang.reflect.Method m = android.view.Window.class.getMethod("setFrameRatePowerSavingsBalanced", boolean.class);
+            m.invoke(getWindow(), false);
+        } catch (Throwable ignored) { }
     }
 
     private void setFbMode(boolean on) {
@@ -299,6 +327,7 @@ public class MainActivity extends Activity {
             lp.preferredDisplayModeId = pick.getModeId();
             lp.preferredRefreshRate = pick.getRefreshRate();
             getWindow().setAttributes(lp);
+            forceHighFrameRate(pick.getRefreshRate());
         } catch (Exception ignored) { }
     }
 
