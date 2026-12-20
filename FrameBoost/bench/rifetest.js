@@ -21,13 +21,14 @@ const srv = http.createServer((q, r) => {
   p.on('console', m => console.log('CONSOLE', m.text()));
   await p.goto(`http://localhost:${srv.address().port}/`);
   await p.addScriptTag({ url: '/rife_gl.js' });
-  const res = await p.evaluate(async (REP) => {
+  const res = await p.evaluate(async ([REP, MODE]) => {
     const W = 960, H = 544;
     const gl = document.getElementById('c').getContext('webgl2');
     gl.getExtension('EXT_color_buffer_float');
     const get = async (u, t) => { const r = await fetch(u); return t ? r.text() : r.arrayBuffer(); };
     const net = FBRife.loadNet(gl, await get('/rife416l.json', 1), await get('/rife416l.bin'));
     net.setSize(W, H);
+    if (MODE) net.mode = MODE;
     const mkTex = (f32) => {
       const px = new Uint8Array(W * H * 4);
       for (let i = 0; i < W * H; i++) for (let c = 0; c < 3; c++) px[i * 4 + c] = Math.round(f32[c * W * H + i] * 255);
@@ -57,8 +58,8 @@ const srv = http.createServer((q, r) => {
     times.sort((a, b) => a - b);
     const R = gl.getExtension('WEBGL_debug_renderer_info');
     return { flowMeanErr: ef / (n * 4), flowMaxErr: efm, maskMeanErr: em / n, ms: times[times.length >> 1], gpu: R ? gl.getParameter(R.UNMASKED_RENDERER_WEBGL) : '?',
-      sample: [fl[0], fl[1], rf[0], rf[n]] };
-  }, REP);
+      sample: [fl[0], fl[1], rf[0], rf[n]], mode: net.mode, uboOk: !!net.uboOk, uboErr: net.uboErr || '' };
+  }, [REP, process.env.MODE || '']);
   console.log(JSON.stringify(res));
   await b.close(); srv.close();
 })();

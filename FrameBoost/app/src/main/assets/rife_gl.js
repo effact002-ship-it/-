@@ -77,6 +77,54 @@
     '  o = acc;\n' +
     '}\n';
 
+  // 가중치를 유니폼 버퍼(상수 메모리)에서 읽는 판(출력 그룹마다 그리기 1번, 같은 텍스처 안에서 영역만 바꿔 그림)
+  function convU(maxv) {
+    return HDR + 'layout(std140) uniform Wb { vec4 w[' + maxv + ']; };\n' +
+      'uniform sampler2D X; uniform sampler2D Res; uniform ivec3 xd; uniform ivec3 yd; uniform ivec2 cell; uniform int og;\n' +
+      'uniform int nIg; uniform int stride; uniform int act; uniform int useRes; uniform int bIdx;\n' +
+      'out vec4 o;\n' +
+      'void main(){\n' +
+      '  ivec2 op = ivec2(gl_FragCoord.xy) - cell;\n' +
+      '  vec4 acc = w[bIdx];\n' +
+      '  ivec2 ip0 = op * stride - 1;\n' +
+      '  for (int ig = 0; ig < nIg; ig++) {\n' +
+      '    ivec2 base = ivec2((ig % xd.z) * xd.x, (ig / xd.z) * xd.y);\n' +
+      '    for (int k = 0; k < 9; k++) {\n' +
+      '      ivec2 ip = ip0 + ivec2(k % 3, k / 3);\n' +
+      '      if (ip.x >= 0 && ip.y >= 0 && ip.x < xd.x && ip.y < xd.y) {\n' +
+      '        int L = (ig * 9 + k) * 4;\n' +
+      '        acc += texelFetch(X, base + ip, 0) * mat4(w[L], w[L + 1], w[L + 2], w[L + 3]);\n' +
+      '      }\n' +
+      '    }\n' +
+      '  }\n' +
+      '  if (useRes == 1) acc += at(Res, yd, og, op);\n' +
+      '  if (act == 1) acc = max(acc, 0.2 * acc);\n' +
+      '  o = acc;\n' +
+      '}\n';
+  }
+  function convTU(maxv) {
+    return HDR + 'layout(std140) uniform Wb { vec4 w[' + maxv + ']; };\n' +
+      'uniform sampler2D X; uniform ivec3 xd; uniform ivec2 cell; uniform int nIg; uniform int bIdx;\n' +
+      'out vec4 o;\n' +
+      'void main(){\n' +
+      '  ivec2 op = ivec2(gl_FragCoord.xy) - cell;\n' +
+      '  vec4 acc = w[bIdx];\n' +
+      '  int ky0 = (op.y + 1) & 1, kx0 = (op.x + 1) & 1;\n' +
+      '  for (int ig = 0; ig < nIg; ig++) {\n' +
+      '    ivec2 base = ivec2((ig % xd.z) * xd.x, (ig / xd.z) * xd.y);\n' +
+      '    for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {\n' +
+      '      int ky = ky0 + 2 * a, kx = kx0 + 2 * b;\n' +
+      '      ivec2 ip = ivec2((op.x + 1 - kx) / 2, (op.y + 1 - ky) / 2);\n' +
+      '      if (ip.x >= 0 && ip.y >= 0 && ip.x < xd.x && ip.y < xd.y) {\n' +
+      '        int L = (ig * 16 + ky * 4 + kx) * 4;\n' +
+      '        acc += texelFetch(X, base + ip, 0) * mat4(w[L], w[L + 1], w[L + 2], w[L + 3]);\n' +
+      '      }\n' +
+      '    }\n' +
+      '  }\n' +
+      '  o = acc;\n' +
+      '}\n';
+  }
+
   // 블록 입력 만들기(+ 1/s 축소, PyTorch bilinear align_corners=False 와 같은 방식). 출력 그룹 5개.
   var FS_ASM = HDR + OUTPOS +
     'uniform sampler2D IA; uniform sampler2D IB; uniform sampler2D FA; uniform sampler2D FB;\n' +
@@ -157,6 +205,8 @@
     this.fbo = gl.createFramebuffer();
     this.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.packWeights(layersJson, weightsU16);
+    this.mode = 'tex';
+    try { this.packUbo(layersJson, weightsU16, prog); } catch (e) { this.uboErr = String(e.message || e); }
     this.size = null;
     this.key = [null, null];
   }
@@ -199,6 +249,54 @@
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, W, H, 0, gl.RGBA, gl.HALF_FLOAT, buf);
     this.L = {};
     for (i = 0; i < info.length; i++) this.L[info[i].name] = info[i];
+  };
+
+  function h2f(h) {
+    var s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    if (e === 0) return s * m * Math.pow(2, -24);
+    if (e === 31) return m ? NaN : s * Infinity;
+    return s * (1 + m / 1024) * Math.pow(2, e - 15);
+  }
+
+  /** 유니폼 버퍼용 가중치: (층, 출력 그룹)마다 [가중치 mat4들..., 편향] 을 정렬 간격에 맞춰 놓는다 */
+  Net.prototype.packUbo = function (meta, w, prog) {
+    var gl = this.gl, names = Object.keys(this.L), i, maxv = 0;
+    for (i = 0; i < names.length; i++) { var I0 = this.L[names[i]]; maxv = Math.max(maxv, I0.nIg * I0.taps * 4 + 1); }
+    var limit = gl.getParameter(gl.MAX_UNIFORM_BLOCK_SIZE);
+    if (maxv * 16 > limit) throw new Error('유니폼 버퍼 한도 부족 ' + limit);
+    var align = Math.max(16, gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT)) / 4, total = 0;
+    for (i = 0; i < names.length; i++) {
+      var I = this.L[names[i]], cv = I.nIg * I.taps * 4 + 1;
+      I.ubo = [];
+      for (var og = 0; og < I.nOg; og++) { I.ubo.push(total); total += Math.ceil(cv * 4 / align) * align; }
+    }
+    total += maxv * 4; // 마지막 칸도 블록 크기만큼 묶을 수 있게
+    var f = new Float32Array(total), wi = 0;
+    for (i = 0; i < names.length; i++) {
+      var J = this.L[names[i]], src = J.src;
+      for (var g = 0; g < J.nOg; g++) {
+        var base = J.ubo[g];
+        for (var ig = 0; ig < J.nIg; ig++) for (var k = 0; k < J.taps; k++) for (var j = 0; j < 4; j++) {
+          var co = g * 4 + j; if (co >= J.cout) continue;
+          for (var c = 0; c < 4; c++) {
+            var ci = ig * 4 + c; if (ci >= J.cin) continue;
+            var idx = J.isT ? ((ci * J.cout + co) * J.taps + k) : ((co * J.cin + ci) * J.taps + k);
+            f[base + ((ig * J.taps + k) * 4 + j) * 4 + c] = h2f(w[src.w + idx]);
+          }
+        }
+        var bo = base + (J.nIg * J.taps * 4) * 4;
+        for (var jj = 0; jj < 4; jj++) if (g * 4 + jj < J.cout) f[bo + jj] = h2f(w[src.b + g * 4 + jj]);
+      }
+    }
+    this.ubo = gl.createBuffer();
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.ubo);
+    gl.bufferData(gl.UNIFORM_BUFFER, f, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+    this.maxv = maxv;
+    this.P.convU = prog(convU(maxv)); this.P.convTU = prog(convTU(maxv));
+    var ps = [this.P.convU, this.P.convTU];
+    for (i = 0; i < 2; i++) gl.uniformBlockBinding(ps[i], gl.getUniformBlockIndex(ps[i], 'Wb'), 0);
+    this.uboOk = true;
   };
 
   Net.prototype.tex2 = function (w, h, filter) {
@@ -267,6 +365,7 @@
   Net.prototype.dims = function (p, name, T) { this.gl.uniform3i(this.U(p, name), T.w, T.h, T.cols); };
 
   Net.prototype.conv = function (name, X, Y, act, Res, part, nparts) {
+    if (this.mode === 'ubo' && this.uboOk) return this.convUbo(name, X, Y, act, Res);
     var gl = this.gl, I = this.L[name], p = I.isT ? this.P.convt : this.P.conv, U = this.U.bind(this, p);
     gl.useProgram(p);
     this.target(Y.tex, Y.W, Y.H);
@@ -287,6 +386,53 @@
     gl.uniform1i(U('bBase'), I.bBase);
     this.draw();
     if (nparts > 1) gl.disable(gl.SCISSOR_TEST);
+  };
+
+  Net.prototype.convUbo = function (name, X, Y, act, Res) {
+    var gl = this.gl, I = this.L[name], p = I.isT ? this.P.convTU : this.P.convU, U = this.U.bind(this, p);
+    gl.useProgram(p);
+    this.target(Y.tex, Y.W, Y.H);
+    this.bind(1, X.tex); gl.uniform1i(U('X'), 1);
+    if (!I.isT) {
+      this.bind(2, Res ? Res.tex : X.tex); gl.uniform1i(U('Res'), 2);
+      gl.uniform1i(U('stride'), I.stride); gl.uniform1i(U('act'), act ? 1 : 0); gl.uniform1i(U('useRes'), Res ? 1 : 0);
+      this.dims(p, 'yd', Y);
+    }
+    this.dims(p, 'xd', X);
+    gl.uniform1i(U('nIg'), I.nIg);
+    gl.uniform1i(U('bIdx'), I.nIg * I.taps * 4);
+    for (var og = 0; og < I.nOg; og++) {
+      var cx = (og % Y.cols) * Y.w, cy = Math.floor(og / Y.cols) * Y.h;
+      gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, this.ubo, I.ubo[og] * 4, this.maxv * 16);
+      gl.viewport(cx, cy, Y.w, Y.h);
+      gl.uniform2i(U('cell'), cx, cy);
+      if (!I.isT) gl.uniform1i(U('og'), og);
+      this.draw();
+    }
+  };
+
+  /** 속도 측정: 크기별로 신경망 1회(두 그림 특징 포함) 시간(ms). 각 모드 3회 중 최솟값 */
+  Net.prototype.bench = function (srcA, srcB, sizes, modes) {
+    var gl = this.gl, out = {}, keep = this.size ? this.size.slice() : null, keepMode = this.mode, px = new Uint8Array(4);
+    var sync = function () { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
+    for (var m = 0; m < modes.length; m++) {
+      if (modes[m] === 'ubo' && !this.uboOk) continue;
+      this.mode = modes[m];
+      for (var i = 0; i < sizes.length; i++) {
+        this.setSize(sizes[i][0], sizes[i][1]);
+        this.runAll(srcA, srcB, 0.5); gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); sync();
+        var best = 1e9;
+        for (var r = 0; r < 3; r++) {
+          var t0 = performance.now();
+          this.runAll(srcA, srcB, 0.5); gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); sync();
+          best = Math.min(best, performance.now() - t0);
+        }
+        out[modes[m] + ' ' + sizes[i][0] + 'x' + sizes[i][1]] = Math.round(best);
+      }
+    }
+    this.mode = keepMode;
+    if (keep) this.setSize(keep[0], keep[1]);
+    return out;
   };
 
   /** 합성곱 한 층을 계산량에 맞춰 여러 단계로 쪼갠다(한 단계가 한 화면 프레임을 넘지 않게) */
