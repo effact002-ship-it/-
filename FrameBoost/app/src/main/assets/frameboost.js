@@ -79,12 +79,14 @@
   function getPref(k) { try { return bridge() ? (bridge().getPref(k) || '') : ''; } catch (e) { return ''; } }
   function setPref(k, v) { try { if (bridge()) bridge().setPref(k, v); } catch (e) {} }
   function applyRefresh() { try { if (bridge()) bridge().setRefresh(targetFps); } catch (e) {} }
+  /** 자동 품질 시작 단계: 이 기기에서 마지막으로 안정적이던 단계(없으면 최저) */
+  function startLevel() { var l = getPref('autolv'); return PRESETS[l] ? l : 'min'; }
   function activePreset() { return qualityMode === 'auto' ? autoLevel : qualityMode; }
 
   function loadPrefs() {
     qualityMode = getPref('quality') || 'auto';
     if (qualityMode !== 'auto' && !PRESETS[qualityMode]) qualityMode = 'auto';
-    autoLevel = 'balanced';
+    autoLevel = startLevel();
     targetFps = parseInt(getPref('target'), 10) || 120;
     if (TARGETS.indexOf(targetFps) < 0) targetFps = 120;
     fillMode = getPref('fill') === '1';
@@ -973,17 +975,18 @@
     var i = ORDER.indexOf(autoLevel);
     if (slowSecs >= 2) {
       if (qualityMode === 'auto') {
-        if (i < ORDER.length - 1) { autoLevel = ORDER[i + 1]; updateLabels(); coolDown = 20; }
+        if (i < ORDER.length - 1) { autoLevel = ORDER[i + 1]; setPref('autolv', autoLevel); updateLabels(); coolDown = 20; jobs = []; }
         slowSecs = 0;
       } else {
         slowHint = true;
       }
-    } else if (qualityMode === 'auto' && fastSecs >= 6 && coolDown === 0 && i > 0) {
+    } else if (qualityMode === 'auto' && fastSecs >= 4 && coolDown === 0 && i > 0) {
       // 여유가 있으면 한 단계 올려 본다(다시 버벅이면 내려가고 20초간 유지)
       autoLevel = ORDER[i - 1];
       updateLabels();
       fastSecs = 0;
-      coolDown = 8;
+      coolDown = 6;
+      setPref('autolv', autoLevel);
     }
     updateOsd(hz);
     if (timeLabel && !seeking) updateSeek();
@@ -992,6 +995,7 @@
 
   function resize() {
     if (!canvas) return;
+    fitContainer();
     var r = canvas.getBoundingClientRect();
     var cw = Math.max(1, r.width || window.innerWidth), ch = Math.max(1, r.height || window.innerHeight);
     var dpr = window.devicePixelRatio || 1, scale = dpr;
@@ -1067,7 +1071,7 @@
     qualityBtn = btn('', function () {
       var modes = ['auto'].concat(ORDER);
       qualityMode = modes[(modes.indexOf(qualityMode) + 1) % modes.length];
-      if (qualityMode === 'auto') autoLevel = 'balanced';
+      if (qualityMode === 'auto') autoLevel = startLevel();
       setPref('quality', qualityMode);
     });
     row2.appendChild(qualityBtn);
@@ -1094,7 +1098,7 @@
       applyRefresh();
     });
     row2.appendChild(targetBtn);
-    fitBtn = btn('', function () { fillMode = !fillMode; setPref('fill', fillMode ? '1' : '0'); dirty = true; });
+    fitBtn = btn('', function () { fillMode = !fillMode; setPref('fill', fillMode ? '1' : '0'); dirty = true; fitContainer(); });
     row2.appendChild(fitBtn);
     osdBtn = btn('', function () { osdOn = !osdOn; setPref('osd', osdOn ? '1' : '0'); updateOsd(); });
     row2.appendChild(osdBtn);
@@ -1192,21 +1196,41 @@
     if (container) {
       containerCss = container.style.cssText;
       videoCss = video.style.cssText;
-      container.style.cssText += ';position:fixed !important;left:0 !important;top:0 !important;' +
-        'width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;' +
-        'z-index:2147483646 !important;margin:0 !important;transform:none !important;background:#000 !important;';
+      fitContainer();
       // 원본 영상이 캔버스보다 위에 그려지는 사이트가 있어 거의 투명하게(0이면 갱신이 멈출 수 있음)
       video.style.cssText += ';width:100% !important;height:100% !important;object-fit:contain !important;' +
         'opacity:0.01 !important;';
       canvas.style.cssText = CANVAS_CSS;
       video.insertAdjacentElement('afterend', canvas);
-      var r = container.getBoundingClientRect();
-      if (r.width >= window.innerWidth * 0.9 && r.height >= window.innerHeight * 0.5) return;
+      var r = container.getBoundingClientRect(), bx = videoBox();
+      if (r.width >= bx[2] * 0.9 && r.height >= bx[3] * 0.9) return;
       if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
       restoreContainer();
     }
     canvas.style.cssText = CANVAS_CSS + 'z-index:2147483646;';
     document.documentElement.appendChild(canvas);
+  }
+
+  /** 영상 비율에 맞춘 화면 안 상자 [left, top, width, height] (맞춤: 화면 안에 다 보이게, 채우기: 화면을 덮게) */
+  function videoBox() {
+    var W = window.innerWidth, H = window.innerHeight;
+    var ar = video && video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+    var w = W, h = W / ar;
+    if ((h > H) !== fillMode) { h = H; w = H * ar; }
+    return [Math.round((W - w) / 2), Math.round((H - h) / 2), Math.round(w), Math.round(h)];
+  }
+
+  /**
+   * 플레이어 상자를 영상 비율 그대로 화면 가운데에 둔다. 화면 전체(100vw x 100vh)로 키우면
+   * 화면이 16:9보다 길쭉한 폰에서 사이트 내부 상자가 화면보다 커져 자막이 화면 밖으로 밀려난다.
+   */
+  function fitContainer() {
+    if (!container) return;
+    var b = videoBox();
+    container.style.cssText = containerCss + ';position:fixed !important;left:' + b[0] + 'px !important;top:' + b[1] + 'px !important;' +
+      'width:' + b[2] + 'px !important;height:' + b[3] + 'px !important;max-width:none !important;max-height:none !important;' +
+      'min-width:0 !important;min-height:0 !important;padding:0 !important;' +
+      'z-index:2147483646 !important;margin:0 !important;transform:none !important;background:transparent !important;';
   }
 
   function restoreContainer() {
@@ -1225,6 +1249,36 @@
     subTimer = setInterval(updateSubtitles, 200);
   }
 
+  var SUB_SEL = '[class*="subtitle" i],[class*="caption" i],[class*="cue" i],[id*="subtitle" i],[id*="caption" i],' +
+    '[class*="srt" i],[class*="smi" i],[class*="jamak" i],.vjs-text-track-display,.jw-captions,.shaka-text-container';
+
+  /**
+   * 사이트가 직접 그리는 자막: 화면 밖으로 밀려났거나 내 화면(캔버스)에 가려졌을 때만 글자를 읽어 대신 보여준다.
+   * 제대로 보이고 있으면 겹치지 않게 빈 문자열.
+   */
+  function siteSubtitle() {
+    var root = container || document, els;
+    try { els = root.querySelectorAll(SUB_SEL); } catch (e) { return ''; }
+    var best = '', W = window.innerWidth, H = window.innerHeight;
+    for (var i = 0; i < els.length && i < 40; i++) {
+      var e = els[i];
+      if (e === subEl || (panel && panel.contains(e))) continue;
+      var t = (e.innerText || '').trim();
+      if (!t || t.length > 300 || t.length <= best.length) continue;
+      var cs = getComputedStyle(e);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || +cs.opacity === 0) continue;
+      var r = e.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      var shown = r.top >= 0 && r.bottom <= H && r.left >= 0 && r.right <= W;
+      if (shown) {
+        var top = document.elementFromPoint(Math.min(W - 1, Math.max(0, r.left + r.width / 2)), Math.min(H - 1, Math.max(0, r.top + r.height / 2)));
+        if (top && (e === top || e.contains(top))) continue; // 사이트 자막이 잘 보이는 중
+      }
+      best = t;
+    }
+    return best;
+  }
+
   function updateSubtitles() {
     if (!subEl || !video) return;
     var text = '', tracks = video.textTracks;
@@ -1237,6 +1291,7 @@
         if (tt) text += (text ? '\n' : '') + tt;
       }
     }
+    if (!text) text = siteSubtitle();
     if (text === lastSub) return;
     lastSub = text;
     subEl.textContent = text;
