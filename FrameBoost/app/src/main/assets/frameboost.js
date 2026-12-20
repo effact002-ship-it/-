@@ -12,9 +12,10 @@
  *
  * 애니 특화 처리
  *  1) 카메라 패닝: CPU에서 화면 전체 이동량을 구해 움직임 탐색의 출발점으로 쓰고 배경 떨림을 잡는다.
- *  2) 선화 보호: 윤곽선 부근에서 두 그림이 어긋나면 섞지 않고 한쪽 그림을 쓴다.
+ *  2) 움직임 앞으로 투영: 그림 한 쌍마다 각 점을 중간 시점(8개) 위치로 뿌려 그 시점의 움직임 지도를 만든다.
+ *     겹치면 화면 전체 이동과 더 다르게 움직이는 쪽(앞 물체)이 이긴다. 빠르고 가는 물체가 끊기지 않는다.
  *  3) 고정 영역 보호: 같은 자리 색이 두 그림에서 같으면(자막, 로고, 테두리) 그대로 둔다.
- *  4) 불확실한 곳(이펙트, 가려짐)은 억지로 늘이지 않고 가까운 원본 그림을 쓴다.
+ *  4) (선화 보호/실패 영역 원본 대체는 투영 방식에서 오히려 품질을 떨어뜨려 뺐다. 시험대 기준)
  *  5) 장면 전환은 건너뛴다.
  *  6) 품질: 자동/고품질/균형/절전. 자동은 화면 갱신이 밀리면 한 단계씩 낮춘다.
  */
@@ -31,7 +32,7 @@
   var BLACK_FRAMES = 30;
   var SCENE_CUT = 45;       // 화면 이동 보정 후에도 평균 차이가 이보다 크면 장면 전환
   var GLOBAL_SEARCH = 10;
-  var NSLOT = 12, NSET = 6;
+  var NSLOT = 12, NSET = 6, PSIZE = 2.0;
   var MAX_LATENCY = 160;
   var TARGETS = [120, 144, 90, 60];
 
@@ -56,7 +57,8 @@
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
   var slots = [], sets = [], pending = [], pairs = [], lastDistinct = -1;
   var lumaFbo = null, thumbBuf = null;
-  var lvTex = [], lvFbo = [], lvW = [], lvH = [], medTex = null, medFbo = null;
+  var lvTex = [], lvFbo = [], lvW = [], lvH = [], medTex = null, medFbo = null, projDepth = null;
+  var NPROJ = 8;
   var latency = 110, recentDur = [];
   var dirty = true, lastDraw = 0, lastVfc = 0, lastTime = -1, blackCount = 0;
   // 통계
@@ -250,16 +252,19 @@
   var FS_INTERP = '#version 300 es\n' +
     'precision highp float;\n' +
     'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D fab; uniform sampler2D fba; uniform sampler2D mask;\n' +
-    'uniform sampler2D bad;\n' +
-    'uniform float t; uniform vec2 px;\n' +
+    'uniform mediump sampler2DArray proj; uniform float layer;\n' +
+    'uniform float t; uniform vec2 px; uniform float gpan;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'float maxc(vec3 v){ return max(v.r, max(v.g, v.b)); }\n' +
     'void main(){\n' +
     '  vec2 f = texture(fab, uv).rg;\n' +
     '  f = texture(fab, uv - t * f).rg;\n' +
-    '  vec2 pA = uv - t * f;\n' +
     '  vec2 g = texture(fba, uv).rg;\n' +
     '  g = texture(fba, uv - (1.0 - t) * g).rg;\n' +
+    // 중간 시점으로 투영된 움직임이 있으면 그것을 쓴다(빠르고 가는 물체도 제자리에서 찾음)
+    '  vec4 pr = texture(proj, vec3(uv, layer));\n' +
+    '  if (pr.a > 0.25) { f = pr.rg / pr.a; g = -f; }\n' +
+    '  vec2 pA = uv - t * f;\n' +
     '  vec2 pB = uv - (1.0 - t) * g;\n' +
     '  vec3 a = texture(FA, pA).rgb;\n' +
     '  vec3 b = texture(FB, pB).rgb;\n' +
@@ -270,15 +275,28 @@
     '  vec3 col = (a * wA + b * wB) / (wA + wB);\n' +
     '  vec2 m = texture(mask, uv).rg;\n' +
     '  vec3 sa = texture(FA, uv).rgb, sb = texture(FB, uv).rgb;\n' +
-    // 선화 보호: 선 부근에서 두 그림이 어긋나면 섞지 않고 더 믿을 만한 쪽
-    '  col = mix(col, wA >= wB ? a : b, m.g * smoothstep(0.08, 0.25, maxc(abs(a - b))));\n' +
-    // 움직임을 믿기 어려운 곳(이펙트, 가려짐)은 억지로 늘이지 않고 가까운 원본 그림
-    // 실패 영역: 늘이지 않고 원본 그림(원래 애니의 끊어지는 움직임)
-    '  col = mix(col, t < 0.5 ? sa : sb, smoothstep(0.6, 0.9, texture(bad, uv).r));\n' +
-    // 고정 영역 보호
-    '  col = mix(col, mix(sa, sb, t), m.r);\n' +
+    // 고정 영역 보호(자막, 로고, 테두리). 화면 전체가 패닝 중이면 움직임이 거의 없는 곳에서만 적용
+    '  col = mix(col, mix(sa, sb, t), m.r * mix(1.0, 1.0 - smoothstep(0.5, 2.0, length(mix(f, -g, 0.5) * px)), smoothstep(1.0, 3.0, gpan)));\n' +
     '  o = vec4(col, 1.0);\n' +
     '}\n';
+
+  var VS_SPLAT = '#version 300 es\n' +
+    'precision highp float;\n' +
+    'uniform highp sampler2D flow; uniform ivec2 fsize; uniform float tt; uniform float sgn; uniform vec2 gflow; uniform vec2 cap; uniform float psize;\n' +
+    'out vec2 fv;\n' +
+    'void main(){\n' +
+    '  ivec2 q = ivec2(gl_VertexID % fsize.x, gl_VertexID / fsize.x);\n' +
+    '  vec2 f = texelFetch(flow, q, 0).rg;\n' +
+    '  vec2 p = (vec2(q) + 0.5) / vec2(fsize) + tt * f;\n' +
+    '  fv = sgn * f;\n' +
+    '  float rel = length((fv - gflow) * cap);\n' +
+    '  gl_Position = vec4(p * 2.0 - 1.0, 0.999 - 1.998 * clamp(rel / 300.0, 0.0, 1.0), 1.0);\n' +
+    '  gl_PointSize = psize;\n' +
+    '}\n';
+  var FS_SPLAT = '#version 300 es\n' +
+    'precision highp float;\n' +
+    'in vec2 fv; out vec4 o;\n' +
+    'void main(){ o = vec4(fv, 0.0, 1.0); }\n';
 
   var FS_BLIT = '#version 300 es\n' +
     'precision mediump float;\n' +
@@ -295,9 +313,9 @@
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
     return s;
   }
-  function prog(fs) {
+  function prog(fs, vs) {
     var p = gl.createProgram();
-    gl.attachShader(p, sh(gl.VERTEX_SHADER, VS));
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, vs || VS));
     gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
     gl.linkProgram(p);
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
@@ -340,6 +358,7 @@
     P.median = prog(FS_MEDIAN);
     P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
+    P.splat = prog(FS_SPLAT, VS_SPLAT);
     capW = capH = 0;
   }
 
@@ -358,7 +377,9 @@
       gl.deleteTexture(st.ab); gl.deleteTexture(st.ba); gl.deleteTexture(st.mask);
       gl.deleteFramebuffer(st.abFbo); gl.deleteFramebuffer(st.baFbo); gl.deleteFramebuffer(st.maskFbo);
       gl.deleteTexture(st.bad); gl.deleteFramebuffer(st.badFbo);
+      gl.deleteTexture(st.proj); for (var k = 0; k < st.projFbo.length; k++) gl.deleteFramebuffer(st.projFbo[k]);
     }
+    gl.deleteRenderbuffer(projDepth);
     for (i = 0; i < lvTex.length; i++) { gl.deleteTexture(lvTex[i]); gl.deleteFramebuffer(lvFbo[i]); }
     gl.deleteFramebuffer(lumaFbo);
     gl.deleteTexture(medTex); gl.deleteFramebuffer(medFbo);
@@ -406,6 +427,9 @@
       lvTex[i] = newTex(1, gl.RGBA16F, lvW[i], lvH[i], gl.LINEAR);
       lvFbo[i] = newFbo(lvTex[i]);
     }
+    projDepth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, projDepth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, lumaW, lumaH);
     medTex = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
     medFbo = newFbo(medTex);
     for (i = 0; i < NSET; i++) {
@@ -413,8 +437,24 @@
       var ba = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
       var mk = newTex(1, gl.RGBA8, maskW, maskH, gl.LINEAR);
       var bd = newTex(1, gl.R8, lumaW, lumaH, gl.LINEAR);
+      var pj = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, pj);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA16F, lumaW, lumaH, NPROJ);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      var pf = [];
+      for (var k = 0; k < NPROJ; k++) {
+        var fb = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, pj, 0, k);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, projDepth);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('FBO 생성 실패(투영)');
+        pf.push(fb);
+      }
       sets.push({ ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk),
-        bad: bd, badFbo: newFbo(bd) });
+        bad: bd, badFbo: newFbo(bd), proj: pj, projFbo: pf });
     }
     resetTimeline();
     resize();
@@ -578,7 +618,7 @@
       computeFlow(a, b, sets[set].abFbo, gs);
       computeFlow(b, a, sets[set].baFbo, [-gs[0], -gs[1]]);
       computeMask(a, b, sets[set]);
-      computeBad(a, b, sets[set]);
+      computeProj(sets[set], gs);
     }
     var start = A.disp + latency, end = B.disp + latency;
     var now = performance.now();
@@ -640,6 +680,31 @@
     gl.uniform1i(U(P.mask, 'FB'), 1);
     gl.uniform2f(U(P.mask, 'tx'), 1 / capW, 1 / capH);
     draw();
+  }
+
+  // 움직임 앞으로 투영(시점 NPROJ개). 겹치면 화면 전체 이동과 더 다르게 움직이는 쪽(앞에 있는 물체)이 이긴다.
+  function computeProj(st, gs) {
+    st.gpan = Math.sqrt(gs[0] * gs[0] * capW * capW + gs[1] * gs[1] * capH * capH);
+    var p = P.splat;
+    gl.useProgram(p);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+    gl.uniform1i(U(p, 'flow'), 0);
+    gl.uniform2i(U(p, 'fsize'), lumaW, lumaH);
+    gl.uniform2f(U(p, 'gflow'), gs[0], gs[1]);
+    gl.uniform2f(U(p, 'cap'), capW, capH);
+    gl.uniform1f(U(p, 'psize'), PSIZE);
+    gl.viewport(0, 0, lumaW, lumaH);
+    gl.clearColor(0, 0, 0, 0); gl.clearDepth(1);
+    for (var k = 0; k < NPROJ; k++) {
+      var tt = (k + 0.5) / NPROJ;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, st.projFbo[k]);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      bind(0, st.ab); gl.uniform1f(U(p, 'tt'), tt); gl.uniform1f(U(p, 'sgn'), 1);
+      gl.drawArrays(gl.POINTS, 0, lumaW * lumaH);
+      bind(0, st.ba); gl.uniform1f(U(p, 'tt'), 1 - tt); gl.uniform1f(U(p, 'sgn'), -1);
+      gl.drawArrays(gl.POINTS, 0, lumaW * lumaH);
+    }
+    gl.disable(gl.DEPTH_TEST);
   }
 
   function computeBad(a, b, st) {
@@ -718,8 +783,11 @@
     var t = (now - p.start) / (p.end - p.start);
     var st = sets[p.set];
     gl.useProgram(P.interp);
-    bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.ab); bind(3, st.ba); bind(4, st.mask); bind(5, st.bad);
-    gl.uniform1i(U(P.interp, 'bad'), 5);
+    bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.ab); bind(3, st.ba); bind(4, st.mask);
+    gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D_ARRAY, st.proj);
+    gl.uniform1i(U(P.interp, 'proj'), 6);
+    gl.uniform1f(U(P.interp, 'gpan'), st.gpan || 0);
+    gl.uniform1f(U(P.interp, 'layer'), Math.min(NPROJ - 1, Math.floor(Math.max(0, Math.min(1, t)) * NPROJ)));
     gl.uniform1i(U(P.interp, 'FA'), 0);
     gl.uniform1i(U(P.interp, 'FB'), 1);
     gl.uniform1i(U(P.interp, 'fab'), 2);
@@ -1187,7 +1255,7 @@
       computeFlow(0, 1, sets[0].abFbo, gs);
       computeFlow(1, 0, sets[0].baFbo, [-gs[0], -gs[1]]);
       computeMask(0, 1, sets[0]);
-      computeBad(0, 1, sets[0]);
+      computeProj(sets[0], gs);
       return { gx: gm[0], gy: gm[1], resid: gm[2], cut: gm[2] > SCENE_CUT };
     },
     flow: function (which, level) {
