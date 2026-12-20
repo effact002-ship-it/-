@@ -1,74 +1,146 @@
 package com.frameboost.app;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.text.InputType;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TextView;
+import android.widget.ProgressBar;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+
+/** 브라우저 화면. 웹 동영상에서 '보간'을 누르면 보간 화면으로 전체화면 재생한다. */
 public class MainActivity extends Activity {
 
     static final int REQ_OPEN = 200;
     static final int[] FPS = {144, 120, 90, 60};
+    private static final String HOME = "https://www.google.com";
 
     private SharedPreferences prefs;
-    private Button fpsBtn, lastBtn;
+    private WebView web;
+    private EditText urlBox;
+    private LinearLayout bar;
+    private ProgressBar progress;
+    private String script = "";
+    private boolean fbOn = false;
 
+    @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+        script = readAsset("frameboost.js");
+        float d = getResources().getDisplayMetrics().density;
 
-        int pad = (int) (24 * getResources().getDisplayMetrics().density);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
+        root.setBackgroundColor(Color.BLACK);
 
-        TextView title = new TextView(this);
-        title.setText("프레임 부스트");
-        title.setTextSize(24);
-        root.addView(title);
+        bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(0xFF202124);
+        int p = (int) (6 * d);
+        bar.setPadding(p, p, p, p);
 
-        TextView guide = new TextView(this);
-        guide.setText(
-                "저장된 영상을 재생하면서 중간 프레임을 채워 부드럽게 보여줘요.\n\n"
-                + "재생 화면 조작\n"
-                + "- 화면을 탭하면 조작 막대가 나타나요.\n"
-                + "- '보간 ON/OFF'로 원본과 비교할 수 있어요.\n"
-                + "- 파일 관리자에서 영상을 '프레임 부스트로 열기'로 바로 재생할 수도 있어요.\n\n"
-                + "DRM으로 보호된 스트리밍(라프텔, 넷플릭스 등)은 재생할 수 없어요.");
-        guide.setTextSize(15);
-        guide.setPadding(0, pad / 2, 0, pad / 2);
-        root.addView(guide);
-
-        root.addView(button("영상 파일 열기", v -> {
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("video/*");
-            startActivityForResult(i, REQ_OPEN);
-        }));
-
-        lastBtn = button("", v -> {
-            String last = prefs.getString("last", null);
-            if (last != null) play(Uri.parse(last));
+        urlBox = new EditText(this);
+        urlBox.setSingleLine(true);
+        urlBox.setTextColor(Color.WHITE);
+        urlBox.setHintTextColor(0xFF999999);
+        urlBox.setHint("주소 또는 검색어");
+        urlBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        urlBox.setImeOptions(EditorInfo.IME_ACTION_GO);
+        urlBox.setSelectAllOnFocus(true);
+        urlBox.setOnEditorActionListener((v, actionId, ev) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO
+                    || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
+                go();
+                return true;
+            }
+            return false;
         });
-        root.addView(lastBtn);
+        bar.addView(urlBox, new LinearLayout.LayoutParams(0, -2, 1f));
+        bar.addView(button("이동", v -> go()));
+        bar.addView(button("보간", v -> runFb("__FB.toggle()")));
+        bar.addView(button("파일", v -> openFile()));
+        root.addView(bar);
 
-        fpsBtn = button("", v -> {
-            prefs.edit().putInt("fps", (prefs.getInt("fps", 0) + 1) % FPS.length).apply();
-            refresh();
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        root.addView(progress, new LinearLayout.LayoutParams(-1, (int) (3 * d)));
+
+        web = new WebView(this);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false);
+        web.addJavascriptInterface(new Bridge(), "FBAndroid");
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                String scheme = req.getUrl().getScheme();
+                // 앱 실행 링크(intent:// 등)는 무시하고 웹 안에서만 이동
+                return !("http".equals(scheme) || "https".equals(scheme));
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (!urlBox.hasFocus()) urlBox.setText(url);
+                prefs.edit().putString("url", url).apply();
+                view.evaluateJavascript(script, null);
+            }
         });
-        root.addView(fpsBtn);
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                progress.setProgress(newProgress);
+                progress.setVisibility(newProgress >= 100 || fbOn ? View.GONE : View.VISIBLE);
+            }
 
-        ScrollView sv = new ScrollView(this);
-        sv.addView(root);
-        setContentView(sv);
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                // 사이트의 전체화면 버튼 -> 보간 전체화면으로 대체
+                callback.onCustomViewHidden();
+                runFb("__FB.start()");
+            }
+        });
+        root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        setContentView(root);
+        preferHighRefreshRate();
+
+        Uri data = getIntent().getData();
+        web.loadUrl(data != null ? data.toString() : prefs.getString("url", HOME));
     }
 
     private Button button(String text, View.OnClickListener l) {
@@ -79,17 +151,29 @@ public class MainActivity extends Activity {
         return btn;
     }
 
-    @Override
-    protected void onResume() {
-        super.onResume();
-        refresh();
+    private void go() {
+        String t = urlBox.getText().toString().trim();
+        if (t.isEmpty()) return;
+        String url;
+        if (t.startsWith("http://") || t.startsWith("https://")) url = t;
+        else if (t.contains(".") && !t.contains(" ")) url = "https://" + t;
+        else url = "https://www.google.com/search?q=" + URLEncoder.encode(t, StandardCharsets.UTF_8);
+        web.loadUrl(url);
+        urlBox.clearFocus();
+        web.requestFocus();
+        InputMethodManager imm = getSystemService(InputMethodManager.class);
+        if (imm != null) imm.hideSoftInputFromWindow(urlBox.getWindowToken(), 0);
     }
 
-    private void refresh() {
-        fpsBtn.setText("최대 출력: " + FPS[prefs.getInt("fps", 0)] + "fps");
-        String name = prefs.getString("lastName", null);
-        lastBtn.setVisibility(name == null ? View.GONE : View.VISIBLE);
-        if (name != null) lastBtn.setText("이어서 보기: " + name);
+    private void runFb(String cmd) {
+        web.evaluateJavascript(script + "\n;" + cmd + ";", null);
+    }
+
+    private void openFile() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("video/*");
+        startActivityForResult(i, REQ_OPEN);
     }
 
     @Override
@@ -100,17 +184,97 @@ public class MainActivity extends Activity {
         try {
             getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (Exception ignored) { }
-        play(uri);
+        startActivity(new Intent(this, PlayerActivity.class)
+                .setData(uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
     }
 
-    private void play(Uri uri) {
-        Intent i = new Intent(this, PlayerActivity.class)
-                .setData(uri)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        try {
-            startActivity(i);
-        } catch (Exception e) {
-            Toast.makeText(this, "영상을 열 수 없어요", Toast.LENGTH_SHORT).show();
+    /** 보간 모드 진입/종료 시 화면 상태 전환 (스크립트에서 호출) */
+    private class Bridge {
+        @JavascriptInterface
+        public void onMode(boolean on) {
+            runOnUiThread(() -> setFbMode(on));
         }
+
+        @JavascriptInterface
+        public void toast(String msg) {
+            runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+        }
+    }
+
+    private void setFbMode(boolean on) {
+        fbOn = on;
+        bar.setVisibility(on ? View.GONE : View.VISIBLE);
+        progress.setVisibility(View.GONE);
+        WindowInsetsController c = getWindow().getInsetsController();
+        if (c != null) {
+            if (on) {
+                c.hide(WindowInsets.Type.systemBars());
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            } else {
+                c.show(WindowInsets.Type.systemBars());
+            }
+        }
+        if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+    }
+
+    /** 이 앱 화면에서는 기기가 지원하는 가장 높은 주사율(예: 144Hz)을 요청 */
+    private void preferHighRefreshRate() {
+        try {
+            Display display = getDisplay();
+            if (display == null) return;
+            Display.Mode cur = display.getMode();
+            Display.Mode best = cur;
+            for (Display.Mode m : display.getSupportedModes()) {
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth()
+                        && m.getPhysicalHeight() == cur.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate()) {
+                    best = m;
+                }
+            }
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.preferredDisplayModeId = best.getModeId();
+            getWindow().setAttributes(lp);
+        } catch (Exception ignored) { }
+    }
+
+    private String readAsset(String name) {
+        try (InputStream in = getAssets().open(name)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toString("UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (fbOn) runFb("__FB.stop()");
+        else if (web.canGoBack()) web.goBack();
+        else super.onBackPressed();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        web.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        web.onResume();
+    }
+
+    @Override
+    protected void onDestroy() {
+        web.destroy();
+        super.onDestroy();
     }
 }
