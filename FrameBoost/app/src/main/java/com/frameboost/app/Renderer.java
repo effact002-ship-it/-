@@ -59,7 +59,7 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
     private final int capW, capH, dpi, maxFps;
     private final Listener listener;
 
-    volatile boolean bypass = false;
+    volatile boolean active = false; // 표시를 눌러 켜기 전까지는 투명
     private boolean running = false;
 
     // EGL
@@ -382,12 +382,12 @@ public class Renderer implements Choreographer.FrameCallback, SurfaceTexture.OnF
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         GLES30.glViewport(0, 0, outW, outH);
 
-        if (cur < 0 || blackCount >= BLACK_FRAMES || System.nanoTime() - lastArrival > IDLE_NS) {
+        if (!active || cur < 0 || blackCount >= BLACK_FRAMES || System.nanoTime() - lastArrival > IDLE_NS) {
             // 캡처가 없거나, 검게만 나오거나, 1초 넘게 화면 변화가 없으면 투명하게 두어 원래 화면이 그대로 보이게 한다
             GLES30.glClearColor(0f, 0f, 0f, 0f);
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
-        } else if (bypass || next < 0) {
-            blit(next >= 0 ? next : cur);
+        } else if (next < 0) {
+            blit(cur);
         } else {
             float t = segDur <= 0 ? 1f : (System.nanoTime() - segStart) / (float) segDur;
             if (t >= 1f) blit(next);

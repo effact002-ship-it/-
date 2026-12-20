@@ -29,6 +29,26 @@ public class OverlayService extends AccessibilityService {
     private Renderer renderer;
     private boolean closing = false;
     private int lastSrc, lastOut;
+    private boolean skipOk = false;
+
+    /**
+     * 오버레이 레이어를 화면 캡처(가상 디스플레이)에서 제외한다.
+     * 숨겨진 시스템 API라 기기/버전에 따라 막혀 있을 수 있어, 실패하면 false.
+     */
+    private static boolean trySkipCapture(SurfaceView sv) {
+        try {
+            android.view.SurfaceControl sc = sv.getSurfaceControl();
+            android.view.SurfaceControl.Transaction tx = new android.view.SurfaceControl.Transaction();
+            java.lang.reflect.Method m = android.view.SurfaceControl.Transaction.class
+                    .getMethod("setSkipScreenshot", android.view.SurfaceControl.class, boolean.class);
+            m.invoke(tx, sc, true);
+            tx.apply();
+            return true;
+        } catch (Throwable e) {
+            android.util.Log.w("FrameBoost", "setSkipScreenshot unavailable", e);
+            return false;
+        }
+    }
 
     @Override
     protected void onServiceConnected() {
@@ -63,7 +83,15 @@ public class OverlayService extends AccessibilityService {
         surfaceView.setZOrderOnTop(true);
         surfaceView.getHolder().setFormat(PixelFormat.RGBA_8888);
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder h) { }
+            @Override
+            public void surfaceCreated(SurfaceHolder h) {
+                skipOk = trySkipCapture(surfaceView);
+                if (!skipOk) {
+                    Toast.makeText(OverlayService.this,
+                            "이 기기에서는 보간 화면을 캡처에서 뺄 수 없어요. 켜면 화면이 멈출 수 있어요.",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
 
             @Override
             public void surfaceChanged(SurfaceHolder h, int format, int w, int hh) {
@@ -111,10 +139,10 @@ public class OverlayService extends AccessibilityService {
         bg.setColor(0x99000000);
         bg.setCornerRadius(p);
         bubble.setBackground(bg);
-        bubble.setText("보간 ON");
+        bubble.setText("눌러서 보간 시작");
         bubble.setOnClickListener(v -> {
             if (renderer != null) {
-                renderer.bypass = !renderer.bypass;
+                renderer.active = !renderer.active;
                 updateBubble();
             }
         });
@@ -159,8 +187,9 @@ public class OverlayService extends AccessibilityService {
 
     private void updateBubble() {
         if (bubble == null || renderer == null) return;
-        bubble.setText((renderer.bypass ? "보간 OFF" : "보간 ON")
-                + "  원본 " + lastSrc + " / 출력 " + lastOut + "fps");
+        bubble.setText((renderer.active ? "보간 ON" : "보간 OFF (눌러서 시작)")
+                + "  원본 " + lastSrc + " / 출력 " + lastOut + "fps"
+                + (skipOk ? "" : "  [캡처 제외 실패]"));
     }
 
     void stopOverlay() {
