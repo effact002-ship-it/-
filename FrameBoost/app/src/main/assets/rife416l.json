@@ -1,0 +1,581 @@
+{
+"layers": [
+{
+"name": "/encode/cnn0",
+"kind": "Conv_s2",
+"shape": [
+16,
+3,
+3,
+3
+],
+"w": 0,
+"b": 432
+},
+{
+"name": "/encode/cnn1",
+"kind": "Conv",
+"shape": [
+16,
+16,
+3,
+3
+],
+"w": 448,
+"b": 2752
+},
+{
+"name": "/encode/cnn2",
+"kind": "Conv",
+"shape": [
+16,
+16,
+3,
+3
+],
+"w": 2768,
+"b": 5072
+},
+{
+"name": "/encode/cnn3",
+"kind": "ConvTranspose_s2",
+"shape": [
+16,
+4,
+4,
+4
+],
+"w": 5088,
+"b": 6112
+},
+{
+"name": "/block0/conv0/conv0.0/conv0.0.0",
+"kind": "Conv_s2",
+"shape": [
+64,
+15,
+3,
+3
+],
+"w": 6116,
+"b": 14756
+},
+{
+"name": "/block0/conv0/conv0.1/conv0.1.0",
+"kind": "Conv_s2",
+"shape": [
+128,
+64,
+3,
+3
+],
+"w": 14820,
+"b": 88548
+},
+{
+"name": "/block0/convblock/convblock.0/conv",
+"kind": "Conv",
+"shape": [
+128,
+128,
+3,
+3
+],
+"w": 88676,
+"b": 236132
+},
+{
+"name": "/block0/convblock/convblock.1/conv",
+"kind": "Conv",
+"shape": [
+128,
+128,
+3,
+3
+],
+"w": 236260,
+"b": 383716
+},
+{
+"name": "/block0/convblock/convblock.2/conv",
+"kind": "Conv",
+"shape": [
+128,
+128,
+3,
+3
+],
+"w": 383844,
+"b": 531300
+},
+{
+"name": "/block0/convblock/convblock.3/conv",
+"kind": "Conv",
+"shape": [
+128,
+128,
+3,
+3
+],
+"w": 531428,
+"b": 678884
+},
+{
+"name": "/block0/convblock/convblock.4/conv",
+"kind": "Conv",
+"shape": [
+128,
+128,
+3,
+3
+],
+"w": 679012,
+"b": 826468
+},
+{
+"name": "/block0/convblock/convblock.5/conv",
+"kind": "Conv",
+"shape": [
+128,
+128,
+3,
+3
+],
+"w": 826596,
+"b": 974052
+},
+{
+"name": "/block0/convblock/convblock.6/conv",
+"kind": "Conv",
+"shape": [
+128,
+128,
+3,
+3
+],
+"w": 974180,
+"b": 1121636
+},
+{
+"name": "/block0/convblock/convblock.7/conv",
+"kind": "Conv",
+"shape": [
+128,
+128,
+3,
+3
+],
+"w": 1121764,
+"b": 1269220
+},
+{
+"name": "/block0/lastconv/lastconv.0",
+"kind": "ConvTranspose_s2",
+"shape": [
+128,
+24,
+4,
+4
+],
+"w": 1269348,
+"b": 1318500
+},
+{
+"name": "/block1/conv0/conv0.0/conv0.0.0",
+"kind": "Conv_s2",
+"shape": [
+48,
+20,
+3,
+3
+],
+"w": 1318524,
+"b": 1327164
+},
+{
+"name": "/block1/conv0/conv0.1/conv0.1.0",
+"kind": "Conv_s2",
+"shape": [
+96,
+48,
+3,
+3
+],
+"w": 1327212,
+"b": 1368684
+},
+{
+"name": "/block1/convblock/convblock.0/conv",
+"kind": "Conv",
+"shape": [
+96,
+96,
+3,
+3
+],
+"w": 1368780,
+"b": 1451724
+},
+{
+"name": "/block1/convblock/convblock.1/conv",
+"kind": "Conv",
+"shape": [
+96,
+96,
+3,
+3
+],
+"w": 1451820,
+"b": 1534764
+},
+{
+"name": "/block1/convblock/convblock.2/conv",
+"kind": "Conv",
+"shape": [
+96,
+96,
+3,
+3
+],
+"w": 1534860,
+"b": 1617804
+},
+{
+"name": "/block1/convblock/convblock.3/conv",
+"kind": "Conv",
+"shape": [
+96,
+96,
+3,
+3
+],
+"w": 1617900,
+"b": 1700844
+},
+{
+"name": "/block1/convblock/convblock.4/conv",
+"kind": "Conv",
+"shape": [
+96,
+96,
+3,
+3
+],
+"w": 1700940,
+"b": 1783884
+},
+{
+"name": "/block1/convblock/convblock.5/conv",
+"kind": "Conv",
+"shape": [
+96,
+96,
+3,
+3
+],
+"w": 1783980,
+"b": 1866924
+},
+{
+"name": "/block1/convblock/convblock.6/conv",
+"kind": "Conv",
+"shape": [
+96,
+96,
+3,
+3
+],
+"w": 1867020,
+"b": 1949964
+},
+{
+"name": "/block1/convblock/convblock.7/conv",
+"kind": "Conv",
+"shape": [
+96,
+96,
+3,
+3
+],
+"w": 1950060,
+"b": 2033004
+},
+{
+"name": "/block1/lastconv/lastconv.0",
+"kind": "ConvTranspose_s2",
+"shape": [
+96,
+24,
+4,
+4
+],
+"w": 2033100,
+"b": 2069964
+},
+{
+"name": "/block2/conv0/conv0.0/conv0.0.0",
+"kind": "Conv_s2",
+"shape": [
+32,
+20,
+3,
+3
+],
+"w": 2069988,
+"b": 2075748
+},
+{
+"name": "/block2/conv0/conv0.1/conv0.1.0",
+"kind": "Conv_s2",
+"shape": [
+64,
+32,
+3,
+3
+],
+"w": 2075780,
+"b": 2094212
+},
+{
+"name": "/block2/convblock/convblock.0/conv",
+"kind": "Conv",
+"shape": [
+64,
+64,
+3,
+3
+],
+"w": 2094276,
+"b": 2131140
+},
+{
+"name": "/block2/convblock/convblock.1/conv",
+"kind": "Conv",
+"shape": [
+64,
+64,
+3,
+3
+],
+"w": 2131204,
+"b": 2168068
+},
+{
+"name": "/block2/convblock/convblock.2/conv",
+"kind": "Conv",
+"shape": [
+64,
+64,
+3,
+3
+],
+"w": 2168132,
+"b": 2204996
+},
+{
+"name": "/block2/convblock/convblock.3/conv",
+"kind": "Conv",
+"shape": [
+64,
+64,
+3,
+3
+],
+"w": 2205060,
+"b": 2241924
+},
+{
+"name": "/block2/convblock/convblock.4/conv",
+"kind": "Conv",
+"shape": [
+64,
+64,
+3,
+3
+],
+"w": 2241988,
+"b": 2278852
+},
+{
+"name": "/block2/convblock/convblock.5/conv",
+"kind": "Conv",
+"shape": [
+64,
+64,
+3,
+3
+],
+"w": 2278916,
+"b": 2315780
+},
+{
+"name": "/block2/convblock/convblock.6/conv",
+"kind": "Conv",
+"shape": [
+64,
+64,
+3,
+3
+],
+"w": 2315844,
+"b": 2352708
+},
+{
+"name": "/block2/convblock/convblock.7/conv",
+"kind": "Conv",
+"shape": [
+64,
+64,
+3,
+3
+],
+"w": 2352772,
+"b": 2389636
+},
+{
+"name": "/block2/lastconv/lastconv.0",
+"kind": "ConvTranspose_s2",
+"shape": [
+64,
+24,
+4,
+4
+],
+"w": 2389700,
+"b": 2414276
+},
+{
+"name": "/block3/conv0/conv0.0/conv0.0.0",
+"kind": "Conv_s2",
+"shape": [
+24,
+20,
+3,
+3
+],
+"w": 2414300,
+"b": 2418620
+},
+{
+"name": "/block3/conv0/conv0.1/conv0.1.0",
+"kind": "Conv_s2",
+"shape": [
+48,
+24,
+3,
+3
+],
+"w": 2418644,
+"b": 2429012
+},
+{
+"name": "/block3/convblock/convblock.0/conv",
+"kind": "Conv",
+"shape": [
+48,
+48,
+3,
+3
+],
+"w": 2429060,
+"b": 2449796
+},
+{
+"name": "/block3/convblock/convblock.1/conv",
+"kind": "Conv",
+"shape": [
+48,
+48,
+3,
+3
+],
+"w": 2449844,
+"b": 2470580
+},
+{
+"name": "/block3/convblock/convblock.2/conv",
+"kind": "Conv",
+"shape": [
+48,
+48,
+3,
+3
+],
+"w": 2470628,
+"b": 2491364
+},
+{
+"name": "/block3/convblock/convblock.3/conv",
+"kind": "Conv",
+"shape": [
+48,
+48,
+3,
+3
+],
+"w": 2491412,
+"b": 2512148
+},
+{
+"name": "/block3/convblock/convblock.4/conv",
+"kind": "Conv",
+"shape": [
+48,
+48,
+3,
+3
+],
+"w": 2512196,
+"b": 2532932
+},
+{
+"name": "/block3/convblock/convblock.5/conv",
+"kind": "Conv",
+"shape": [
+48,
+48,
+3,
+3
+],
+"w": 2532980,
+"b": 2553716
+},
+{
+"name": "/block3/convblock/convblock.6/conv",
+"kind": "Conv",
+"shape": [
+48,
+48,
+3,
+3
+],
+"w": 2553764,
+"b": 2574500
+},
+{
+"name": "/block3/convblock/convblock.7/conv",
+"kind": "Conv",
+"shape": [
+48,
+48,
+3,
+3
+],
+"w": 2574548,
+"b": 2595284
+},
+{
+"name": "/block3/lastconv/lastconv.0",
+"kind": "ConvTranspose_s2",
+"shape": [
+48,
+24,
+4,
+4
+],
+"w": 2595332,
+"b": 2613764
+}
+],
+"count": 2613788
+}

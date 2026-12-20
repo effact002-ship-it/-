@@ -10,9 +10,11 @@ const names = process.argv.slice(2);
 const scenes = (process.env.SCENES || 'pan,walk,face,enter,door,effect').split(',');
 const SC = process.env.FAST ? 'scenes_s' : 'scenes', RW = process.env.FAST ? 640 : 960, RH = process.env.FAST ? 360 : 540;
 let ENGINE = null;
+// NN=<가중치 폴더> 이면 신경망 모드로 채점(rife_gl.js는 RIFE_JS 또는 엔진 옆 파일)
+const NNDIR = process.env.NN || '', RIFE_JS = process.env.RIFE_JS || path.join(path.dirname(BASE), 'rife_gl.js');
 const srv = http.createServer((q, r) => {
   const u = decodeURIComponent(q.url.split('?')[0]);
-  const f = u === '/' ? null : (u === '/engine.js' ? ENGINE : path.join(ROOT, u));
+  const f = u === '/' ? null : u === '/engine.js' ? ENGINE : u === '/rife_gl.js' ? RIFE_JS : u.startsWith('/nn/') ? path.join(NNDIR, path.basename(u)) : path.join(ROOT, u);
   if (!f) { r.writeHead(200, { 'Content-Type': 'text/html' }); return r.end('<!doctype html><body></body>'); }
   if (!fs.existsSync(f)) { r.writeHead(404); return r.end(); }
   r.writeHead(200); fs.createReadStream(f).pipe(r);
@@ -30,17 +32,25 @@ const srv = http.createServer((q, r) => {
     p.on('pageerror', e => console.log('PAGEERROR', e.message));
     p.on('console', m => { if (m.type() === 'error') console.log('CONSOLE', m.text()); });
     await p.goto(`http://localhost:${PORT}/`);
+    if (NNDIR) await p.addScriptTag({ url: '/rife_gl.js' });
     await p.addScriptTag({ url: '/engine.js' });
     const gpu = await p.evaluate(([w, h, pr]) => {
       __FB._test.setup(w, h, pr);
       const g = document.createElement('canvas').getContext('webgl2'), e = g && g.getExtension('WEBGL_debug_renderer_info');
       return e ? g.getParameter(e.UNMASKED_RENDERER_WEBGL) : '?';
     }, [RW, RH, PRESET]);
+    if (NNDIR) {
+      const ok = await p.evaluate(async () => {
+        const m = await (await fetch('/nn/rife416l.json')).text(), w = await (await fetch('/nn/rife416l.bin')).arrayBuffer();
+        return __FB._test.nn(m, w);
+      });
+      if (!ok) console.log('신경망 모드 실패');
+    }
     const t0 = Date.now();
     for (const sc of scenes) {
       const draws = fs.readFileSync(path.join(ROOT, SC, sc, 'meta.txt'), 'utf8').trim().split(' ').map(Number);
       const plist = process.env.FAST ? fs.readFileSync(path.join(ROOT, SC, sc, 'pairs.txt'), 'utf8').trim().split('\n').map(l => l.split(' ').map(Number)) : draws.slice(0, -1).map((a, i) => [a, draws[i + 1]]);
-      const outDir = path.join(ROOT, 'out', name, sc); fs.mkdirSync(outDir, { recursive: true });
+      const outDir = path.join(ROOT, 'out', process.env.OUTTAG || name, sc); fs.mkdirSync(outDir, { recursive: true });
       const info = [];
       for (const [A, B] of plist) {
         const step = B - A;

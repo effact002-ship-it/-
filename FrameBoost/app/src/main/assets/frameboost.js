@@ -37,9 +37,9 @@
   var TARGETS = [120, 144, 90, 60];
 
   var PRESETS = {
-    high:     { name: '고품질', div: 3 },
-    balanced: { name: '균형', div: 4 },
-    saver:    { name: '절전', div: 6 }
+    high:     { name: '고품질', div: 3, nnW: 960 },
+    balanced: { name: '균형', div: 4, nnW: 640 },
+    saver:    { name: '절전', div: 6, nnW: 480 }
   };
   var ORDER = ['high', 'balanced', 'saver'];
   var LEVELS = [
@@ -54,6 +54,8 @@
   var running = false, interpOn = true;
   var video = null, canvas = null, gl = null, P = {}, raf = 0, vfc = 0;
   var qualityMode = 'auto', autoLevel = 'balanced', targetFps = 120, fillMode = false, osdOn = true;
+  // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
+  var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
   var slots = [], sets = [], pending = [], pairs = [], lastDistinct = -1;
   var lumaFbo = null, thumbBuf = null;
@@ -81,6 +83,7 @@
     if (TARGETS.indexOf(targetFps) < 0) targetFps = 120;
     fillMode = getPref('fill') === '1';
     osdOn = getPref('osd') !== '0';
+    engineMode = getPref('engine') === 'classic' ? 'classic' : 'nn';
   }
 
   // ---------------------------------------------------------------- 셰이더
@@ -298,6 +301,20 @@
     'in vec2 fv; out vec4 o;\n' +
     'void main(){ o = vec4(fv, 0.0, 1.0); }\n';
 
+  // 신경망 모드 합성: 그림 쌍마다 t=0.5에서 구한 움직임(중간->A, 중간->B)을 시점 t에 맞게 비례로 늘이거나 줄여 쓴다
+  var FS_NN = '#version 300 es\n' +
+    'precision highp float;\n' +
+    'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D NF; uniform sampler2D NM;\n' +
+    'uniform float t; uniform vec2 nsize;\n' +
+    'in vec2 uv; out vec4 o;\n' +
+    'void main(){\n' +
+    '  vec4 f = texture(NF, uv); float m = 1.0 / (1.0 + exp(-texture(NM, uv).r));\n' +
+    '  vec3 a = texture(FA, uv + 2.0 * t * f.xy / nsize).rgb;\n' +
+    '  vec3 b = texture(FB, uv + 2.0 * (1.0 - t) * f.zw / nsize).rgb;\n' +
+    '  float wa = (1.0 - t) * m, wb = t * (1.0 - m);\n' +
+    '  o = vec4((a * wa + b * wb) / max(wa + wb, 1e-6), 1.0);\n' +
+    '}\n';
+
   var FS_BLIT = '#version 300 es\n' +
     'precision mediump float;\n' +
     'uniform sampler2D tex;\n' +
@@ -358,6 +375,9 @@
     P.median = prog(FS_MEDIAN);
     P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
+    P.nn = prog(FS_NN);
+    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null;
+    if (engineMode === 'nn') initNet();
     P.splat = prog(FS_SPLAT, VS_SPLAT);
     capW = capH = 0;
   }
@@ -377,6 +397,7 @@
       gl.deleteTexture(st.ab); gl.deleteTexture(st.ba); gl.deleteTexture(st.mask);
       gl.deleteFramebuffer(st.abFbo); gl.deleteFramebuffer(st.baFbo); gl.deleteFramebuffer(st.maskFbo);
       gl.deleteTexture(st.bad); gl.deleteFramebuffer(st.badFbo);
+      if (st.nflow) { gl.deleteTexture(st.nflow); gl.deleteTexture(st.nmask); }
       gl.deleteTexture(st.proj); for (var k = 0; k < st.projFbo.length; k++) gl.deleteFramebuffer(st.projFbo[k]);
     }
     gl.deleteRenderbuffer(projDepth);
@@ -399,6 +420,11 @@
     freeTextures();
     capW = w; capH = h;
     procDiv = PRESETS[activePreset()].div;
+    if (net) {
+      var ns = FBRife.fitSize(PRESETS[activePreset()].nnW, capW, capH);
+      nnW = ns[0]; nnH = ns[1];
+      try { net.setSize(nnW, nnH); } catch (e) { netFail(e); }
+    }
     lumaW = Math.max(8, Math.floor(capW / procDiv));
     lumaH = Math.max(8, Math.floor(capH / procDiv));
     levels = 1 + Math.floor(Math.log(Math.max(lumaW, lumaH)) / Math.LN2);
@@ -453,8 +479,10 @@
         if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('FBO 생성 실패(투영)');
         pf.push(fb);
       }
-      sets.push({ ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk),
-        bad: bd, badFbo: newFbo(bd), proj: pj, projFbo: pf });
+      var st0 = { ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk),
+        bad: bd, badFbo: newFbo(bd), proj: pj, projFbo: pf, nflow: null, nmask: null, nn: false };
+      if (net) { st0.nflow = newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR); st0.nmask = newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR); }
+      sets.push(st0);
     }
     resetTimeline();
     resize();
@@ -613,7 +641,10 @@
     latency = want > latency ? want : latency * 0.97 + want * 0.03;
 
     var set = cut ? -1 : freeSet();
-    if (!cut && set >= 0) {
+    if (!cut && set >= 0 && net) {
+      runNet(a, b, sets[set]);
+    } else if (!cut && set >= 0) {
+      sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
       computeFlow(a, b, sets[set].abFbo, gs);
       computeFlow(b, a, sets[set].baFbo, [-gs[0], -gs[1]]);
@@ -625,6 +656,60 @@
     if (pairs.length) start = Math.max(start, pairs[pairs.length - 1].end);
     if (end <= now) { pairs = []; return; } // 너무 늦게 도착: 건너뜀
     pairs.push({ a: a, b: b, set: set, start: start, end: end });
+  }
+
+  // ---------------------------------------------------------------- 신경망(RIFE 4.16 lite) 모드
+
+  function b64ToU16(parts) {
+    var total = 0, i, bins = [];
+    for (i = 0; i < parts.length; i++) { var s = atob(parts[i]); bins.push(s); total += s.length; }
+    var u8 = new Uint8Array(total), o = 0;
+    for (i = 0; i < bins.length; i++) { var s2 = bins[i]; for (var k = 0; k < s2.length; k++) u8[o++] = s2.charCodeAt(k); }
+    return new Uint16Array(u8.buffer);
+  }
+
+  /** 가중치는 앱에서 받아 페이지에 한 번만 보관(window.__FBW) */
+  function netWeights() {
+    if (window.__FBW) return window.__FBW;
+    var br = bridge();
+    if (!br || !br.nnMeta) throw new Error('신경망 가중치를 받을 수 없어요(앱 업데이트 필요)');
+    var meta = br.nnMeta(), n = br.nnParts(), parts = [];
+    for (var i = 0; i < n; i++) parts.push(br.nnPart(i));
+    window.__FBW = { meta: meta, w: b64ToU16(parts) };
+    return window.__FBW;
+  }
+
+  function initNet() {
+    try {
+      if (!window.FBRife) throw new Error('신경망 코드가 없어요');
+      var W = netWeights();
+      net = FBRife.loadNet(gl, W.meta, W.w);
+      nnFail = '';
+    } catch (e) { netFail(e); }
+  }
+
+  function netFail(e) {
+    net = null; nnFail = String(e && e.message || e);
+    toast('신경망 모드를 쓸 수 없어 기본 엔진으로 동작해요: ' + nnFail);
+  }
+
+  function runNet(a, b, st) {
+    try {
+      net.load(0, slots[a].tex, capW, capH, false);
+      net.load(1, slots[b].tex, capW, capH, false);
+      net.run(0.5, st.nflow, st.nmask);
+      st.nn = true;
+      if (!nnFence) { nnFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); nnT0 = performance.now(); gl.flush(); }
+    } catch (e) { st.nn = false; netFail(e); }
+  }
+
+  /** 신경망 처리 시간 측정(기다리지 않고 완료 여부만 확인) */
+  function pollNet() {
+    if (!nnFence) return;
+    if (gl.getSyncParameter(nnFence, gl.SYNC_STATUS) !== gl.SIGNALED) return;
+    var ms = performance.now() - nnT0;
+    nnMs = nnMs ? nnMs * 0.8 + ms * 0.2 : ms;
+    gl.deleteSync(nnFence); nnFence = null;
   }
 
   function computeFlow(a, b, outFbo, gs) {
@@ -745,6 +830,7 @@
       ingest(video.currentTime, now);
     }
     if (capW) pollPending();
+    if (nnFence) pollNet();
 
     // 끝난 구간 정리
     while (pairs.length > 1 && pairs[0].end <= now) pairs.shift();
@@ -782,6 +868,15 @@
     if (!interpOn || p.set < 0) { blit(p.a); return; } // 보간 OFF / 장면 전환: 원래 타이밍대로
     var t = (now - p.start) / (p.end - p.start);
     var st = sets[p.set];
+    if (st.nn) {
+      gl.useProgram(P.nn);
+      bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.nflow); bind(3, st.nmask);
+      gl.uniform1i(U(P.nn, 'FA'), 0); gl.uniform1i(U(P.nn, 'FB'), 1); gl.uniform1i(U(P.nn, 'NF'), 2); gl.uniform1i(U(P.nn, 'NM'), 3);
+      gl.uniform1f(U(P.nn, 't'), Math.max(0, Math.min(1, t)));
+      gl.uniform2f(U(P.nn, 'nsize'), nnW, nnH);
+      draw();
+      return;
+    }
     gl.useProgram(P.interp);
     bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.ab); bind(3, st.ba); bind(4, st.mask);
     gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D_ARRAY, st.proj);
@@ -810,8 +905,9 @@
     rafPerSec = rafCount;
     var hz = minFrameMs < 1e8 ? 1000 / minFrameMs : 60;
     var playingAnim = !video.paused && pairs.length > 0;
-    if (playingAnim && rafPerSec < hz * 0.7) slowSecs++; else slowSecs = 0;
-    if (playingAnim && rafPerSec >= hz * 0.92) fastSecs++; else fastSecs = 0;
+    var nnBusy = net && nnMs > 0 && srcCount > 0 && nnMs * srcCount > 700;
+    if (playingAnim && (rafPerSec < hz * 0.7 || nnBusy)) slowSecs++; else slowSecs = 0;
+    if (playingAnim && rafPerSec >= hz * 0.92 && !(net && nnMs * srcCount > 350)) fastSecs++; else fastSecs = 0;
     if (coolDown > 0) coolDown--;
     slowHint = false;
     var i = ORDER.indexOf(autoLevel);
@@ -849,7 +945,7 @@
   // ---------------------------------------------------------------- 조작 화면
 
   var fab = null, panel = null, osdEl = null, subEl = null, backdrop = null;
-  var playBtn = null, interpBtn = null, qualityBtn = null, targetBtn = null, fitBtn = null, osdBtn = null;
+  var playBtn = null, interpBtn = null, qualityBtn = null, targetBtn = null, fitBtn = null, osdBtn = null, engineBtn = null;
   var seekBar = null, timeLabel = null, seeking = false, hideTimer = 0, subTimer = 0, lastSub = '';
 
   var BTN_CSS = 'all:initial;font:15px sans-serif;color:#fff;background:#3a3a3a;border-radius:8px;' +
@@ -915,6 +1011,13 @@
       setPref('quality', qualityMode);
     });
     row2.appendChild(qualityBtn);
+    engineBtn = btn('', function () {
+      engineMode = engineMode === 'nn' ? 'classic' : 'nn';
+      setPref('engine', engineMode);
+      if (engineMode === 'nn') { initNet(); } else { net = null; nnFail = ''; }
+      if (capW) alloc(capW, capH);
+    });
+    row2.appendChild(engineBtn);
     targetBtn = btn('', function () {
       targetFps = TARGETS[(TARGETS.indexOf(targetFps) + 1) % TARGETS.length];
       setPref('target', String(targetFps));
@@ -946,6 +1049,7 @@
     qualityBtn.textContent = qualityMode === 'auto'
       ? '품질: 자동(' + PRESETS[autoLevel].name + ')' : '품질: ' + PRESETS[qualityMode].name;
     targetBtn.textContent = '목표 ' + targetFps + 'fps';
+    engineBtn.textContent = engineMode === 'nn' ? '엔진: 신경망' : '엔진: 기본';
     fitBtn.textContent = fillMode ? '화면: 채우기' : '화면: 맞춤';
     osdBtn.textContent = osdOn ? '정보 ON' : '정보 OFF';
   }
@@ -980,6 +1084,7 @@
       '원본 ' + srcCount + 'fps -> 출력 ' + outCount + 'fps (보간 ' + interpCount + ')\n' +
       '화면 갱신 ' + rafPerSec + '/' + Math.round(hz || 0) + 'Hz | 목표 ' + targetFps + 'fps\n' +
       '품질 ' + q + ' | 지연 ' + Math.round(latency) + 'ms\n' +
+      (net ? '엔진 신경망 ' + nnW + 'x' + nnH + ' | 쌍당 ' + Math.round(nnMs) + 'ms\n' : '엔진 기본' + (nnFail ? '(' + nnFail + ')' : '') + '\n') +
       '장면전환 ' + cutTotal + (capW ? ' | 영상 ' + capW + 'x' + capH : '') +
       (slowHint ? '\n화면 갱신이 밀려요. 품질을 낮춰 보세요.' : '');
     osdEl.style.display = 'block';
@@ -1228,6 +1333,12 @@
       canvas.width = w; canvas.height = h;
       return true;
     },
+    /** 시험대에서 신경망 모드 켜기(가중치 직접 전달) */
+    nn: function (metaText, buffer) {
+      window.__FBW = { meta: metaText, w: new Uint16Array(buffer) };
+      engineMode = 'nn'; initNet(); alloc(capW, capH);
+      return !!net;
+    },
     pair: function (imgA, imgB) {
       var ids = [0, 1], imgs = [imgA, imgB], k;
       for (k = 0; k < 2; k++) {
@@ -1252,6 +1363,8 @@
       }
       var gm = globalMotion(slots[0].thumb, slots[1].thumb);
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
+      if (net) { runNet(0, 1, sets[0]); return { gx: gm[0], gy: gm[1], resid: gm[2], cut: false }; }
+      sets[0].nn = false;
       computeFlow(0, 1, sets[0].abFbo, gs);
       computeFlow(1, 0, sets[0].baFbo, [-gs[0], -gs[1]]);
       computeMask(0, 1, sets[0]);

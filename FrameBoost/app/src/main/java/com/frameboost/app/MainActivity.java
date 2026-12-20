@@ -59,7 +59,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences("cfg", MODE_PRIVATE);
-        script = readAsset("frameboost.js");
+        script = readAsset("rife_gl.js") + "\n;\n" + readAsset("frameboost.js");
         float d = getResources().getDisplayMetrics().density;
 
         LinearLayout root = new LinearLayout(this);
@@ -221,6 +221,27 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> applyRefreshRate(fps));
         }
 
+        /** 신경망 구조(json) */
+        @JavascriptInterface
+        public String nnMeta() {
+            return readAsset("rife416l.json");
+        }
+
+        /** 신경망 가중치(5MB)를 1MB씩 base64로 */
+        @JavascriptInterface
+        public int nnParts() {
+            byte[] w = weights();
+            return w == null ? 0 : (w.length + NN_PART - 1) / NN_PART;
+        }
+
+        @JavascriptInterface
+        public String nnPart(int i) {
+            byte[] w = weights();
+            if (w == null) return "";
+            int from = i * NN_PART, len = Math.max(0, Math.min(NN_PART, w.length - from));
+            return android.util.Base64.encodeToString(w, from, len, android.util.Base64.NO_WRAP);
+        }
+
         @JavascriptInterface
         public void toast(String msg) {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
@@ -272,6 +293,23 @@ public class MainActivity extends Activity {
             lp.preferredRefreshRate = pick.getRefreshRate();
             getWindow().setAttributes(lp);
         } catch (Exception ignored) { }
+    }
+
+    private static final int NN_PART = 1 << 20;
+    private byte[] nnWeights;
+
+    private synchronized byte[] weights() {
+        if (nnWeights != null) return nnWeights;
+        try (InputStream in = getAssets().open("rife416l.bin")) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            nnWeights = out.toByteArray();
+        } catch (Exception e) {
+            nnWeights = null;
+        }
+        return nnWeights;
     }
 
     private String readAsset(String name) {
