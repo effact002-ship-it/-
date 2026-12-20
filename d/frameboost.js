@@ -79,6 +79,8 @@
   var minFrameMs = 1e9, lastRaf = 0, slowSecs = 0, fastSecs = 0, coolDown = 0, rafPerSec = 0, slowHint = false;
 
   function bridge() { return window.FBAndroid; }
+  /** 기기 화면이 실제로 도는 주사율(앱이 알려줌): 시스템이 60Hz로 묶는지 구분용 */
+  function curHzText() { try { var h = bridge() && bridge().getCurHz ? +bridge().getCurHz() : 0; return h ? ' | 기기 ' + Math.round(h) + 'Hz' : ''; } catch (e) { return ''; } }
   /** 기기 화면 주사율(앱이 알려줌). 없으면 지금까지 본 가장 짧은 프레임 간격으로 추정 */
   function displayHz() {
     var h = 0;
@@ -486,7 +488,7 @@
     for (i = 0; i < (net ? NSET_NN : NSET); i++) {
       if (net) {
         // 신경망 모드: 움직임/섞는 비율(신경망 해상도)만 있으면 된다(기본 엔진용 큰 텍스처 생략 -> 칸을 더 많이)
-        sets.push({ projFbo: [], nn: false, nflow: newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR), nmask: newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR) });
+        sets.push({ projFbo: [], nn: false, nw: nnW, nh: nnH, nflow: newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR), nmask: newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR) });
         continue;
       }
       var ab = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
@@ -568,7 +570,8 @@
   function ingest(media, disp) {
     var w = video.videoWidth, h = video.videoHeight;
     if (!w || !h) return;
-    if (w !== capW || h !== capH || procDiv !== PRESETS[activePreset()].div || (net && allocNnW !== PRESETS[activePreset()].nnW)) alloc(w, h);
+    if (w !== capW || h !== capH || (!net && procDiv !== PRESETS[activePreset()].div)) alloc(w, h);
+    else if (net && allocNnW !== PRESETS[activePreset()].nnW) resizeNet();
     pollPending();
     var s = freeSlot();
     if (s < 0) return; // 처리가 밀리면 이번 프레임은 건너뜀
@@ -734,6 +737,12 @@
   /** 신경망 작업을 대기열에 넣는다(실제 계산은 runJobs가 프레임마다 나눠서) */
   function runNet(a, b, st, setIdx) {
     st.nn = false;
+    if (st.nw !== nnW || st.nh !== nnH) {
+      // 품질 단계가 바뀐 뒤 처음 쓰는 칸: 새 크기로 다시 만든다(이미 계산된 다른 칸은 옛 크기 그대로 써도 됨)
+      gl.deleteTexture(st.nflow); gl.deleteTexture(st.nmask);
+      st.nflow = newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR); st.nmask = newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR);
+      st.nw = nnW; st.nh = nnH;
+    }
     for (var q = jobs.length - 1; q >= 0; q--) if (jobs[q].set === setIdx) jobs.splice(q, 1);
     try {
       jobs.push({ set: setIdx, st: st, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, 0.5, st.nflow, st.nmask), t0: 0 });
@@ -741,6 +750,20 @@
   }
 
   /** 프레임마다: 마감(해당 구간이 화면에 나올 시각)까지 남은 프레임 수에 맞춰 단계를 나눠 실행 */
+  /** 품질 단계 변경: 영상 프레임과 진행 중인 구간은 그대로 두고 신경망 크기만 바꾼다(멈춤 없이) */
+  function resizeNet() {
+    allocNnW = PRESETS[activePreset()].nnW;
+    var ns = FBRife.fitSize(allocNnW, capW, capH);
+    nnW = ns[0]; nnH = ns[1];
+    jobs = [];
+    try { net.setSize(nnW, nnH); } catch (e) { netFail(e); return; }
+    // 아직 계산이 안 끝난 구간은 새 크기로 다시 계산
+    for (var i = 0; i < pairs.length; i++) {
+      var p = pairs[i];
+      if (p.set >= 0 && !sets[p.set].nn) runNet(p.a, p.b, sets[p.set], p.set);
+    }
+  }
+
   function runJobs(now) {
     var frameMs = minFrameMs < 1e8 ? minFrameMs : 16.7, budget = 0, k;
     // 이미 사라진 구간의 작업은 버린다
@@ -968,7 +991,7 @@
       bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.nflow); bind(3, st.nmask);
       gl.uniform1i(U(P.nn, 'FA'), 0); gl.uniform1i(U(P.nn, 'FB'), 1); gl.uniform1i(U(P.nn, 'NF'), 2); gl.uniform1i(U(P.nn, 'NM'), 3);
       gl.uniform1f(U(P.nn, 't'), Math.max(0, Math.min(1, t)));
-      gl.uniform2f(U(P.nn, 'nsize'), nnW, nnH);
+      gl.uniform2f(U(P.nn, 'nsize'), st.nw, st.nh);
       draw();
       return;
     }
@@ -1018,17 +1041,17 @@
     var i = ORDER.indexOf(autoLevel);
     if (slowSecs >= 2) {
       if (qualityMode === 'auto') {
-        if (i < ORDER.length - 1) { autoLevel = ORDER[i + 1]; setPref('autolv', autoLevel); updateLabels(); coolDown = 20; jobs = []; }
+        if (i < ORDER.length - 1) { autoLevel = ORDER[i + 1]; setPref('autolv', autoLevel); updateLabels(); coolDown = 60; }
         slowSecs = 0;
       } else {
         slowHint = true;
       }
-    } else if (qualityMode === 'auto' && fastSecs >= 4 && coolDown === 0 && i > 0) {
+    } else if (qualityMode === 'auto' && fastSecs >= 12 && coolDown === 0 && i > 0) {
       // 여유가 있으면 한 단계 올려 본다(다시 버벅이면 내려가고 20초간 유지)
       autoLevel = ORDER[i - 1];
       updateLabels();
       fastSecs = 0;
-      coolDown = 6;
+      coolDown = 10;
       setPref('autolv', autoLevel);
     }
     updateOsd(hz);
@@ -1201,7 +1224,7 @@
     osdEl.textContent =
       state + '\n' +
       '원본 ' + srcCount + 'fps -> 출력 ' + outCount + 'fps (보간 ' + interpCount + ')\n' +
-      '화면 갱신 ' + rafPerSec + '/' + Math.round(hz || 0) + 'Hz | 목표 ' + targetFps + 'fps\n' +
+      '화면 갱신 ' + rafPerSec + '/' + Math.round(hz || 0) + 'Hz | 목표 ' + targetFps + 'fps' + curHzText() + '\n' +
       '품질 ' + q + ' | 지연 ' + Math.round(latency) + 'ms\n' +
       (net ? '엔진 신경망 ' + nnW + 'x' + nnH + ' | 쌍 완료 ' + Math.round(nnMs) + 'ms | 대기 ' + jobs.length + '\n' +
         '미리 계산 +' + Math.round(nnBoost) + 'ms | 소리 ' + (audioOn() ? '맞춤 ' + Math.round(latency) + 'ms' : (audioState || '그대로')) + '\n'
