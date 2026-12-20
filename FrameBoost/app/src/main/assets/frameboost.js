@@ -12,15 +12,22 @@
   var MAX_INTERVAL = 150;   // ms. 이보다 길게 멈췄다 바뀌면(일시정지, 탐색) 바로 전환
   var DUP = 0.8;            // 썸네일 평균 차이(0~255) 이하면 같은 그림
   var THUMB_LEVEL = 3;
-  var OCCL = 0.15;
   var BLACK_FRAMES = 30;
+  var SCENE_CUT = 30;       // 썸네일 평균 차이가 이보다 크면 장면 전환으로 보고 보간하지 않음
 
   var running = false, interpOn = true;
   var video = null, canvas = null, ui = null, statsEl = null, interpBtn = null, playBtn = null;
   var gl = null, P = {}, raf = 0, vfc = 0, hideTimer = 0;
-  var capW = 0, capH = 0, lumaW, lumaH, coarseW, coarseH, fineW, fineH, thumbW, thumbH;
+  var capW = 0, capH = 0, lumaW, lumaH, thumbW, thumbH;
   var frameTex = [], lumaTex = [], thumbs = [], lumaFbo;
-  var flowCoarseTex, flowCoarseFbo, flowFineTex, flowFineFbo, flowSmoothTex, flowSmoothFbo, thumbBuf;
+  var LEVELS = [ // 거친 단계부터: 밉 단계, 탐색 반경, 패치 반경, 패치 간격
+    { lod: 3, radius: 6, prad: 1, psz: 1.0 },
+    { lod: 2, radius: 2, prad: 1, psz: 1.0 },
+    { lod: 1, radius: 2, prad: 1, psz: 1.5 },
+    { lod: 0, radius: 1, prad: 1, psz: 1.5 }
+  ];
+  var lvTex = [], lvFbo = [], lvW = [], lvH = [];
+  var flowABTex, flowABFbo, flowBATex, flowBAFbo, thumbBuf, sceneCut = false;
   var cur = -1, next = -1, lastArrival = 0, segStart = 0, segDur = 0, dirty = true, wasSeg = false;
   var srcCount = 0, outCount = 0, statT0 = 0, blackCount = 0, lastVfc = 0, lastTime = -1;
 
@@ -50,19 +57,21 @@
     '  o = vec4(dot(c * 0.25, vec3(0.299, 0.587, 0.114)), 0.0, 0.0, 1.0);\n' +
     '}\n';
 
+  // 블록 매칭 + 서브픽셀 보정. A의 각 지점이 B에서 어디로 갔는지(uv 단위)와 매칭 오차.
   var FS_FLOW = '#version 300 es\n' +
     'precision highp float;\n' +
     'uniform sampler2D A; uniform sampler2D B; uniform sampler2D prevFlow;\n' +
-    'uniform float lod; uniform vec2 texel; uniform int radius; uniform float psz;\n' +
+    'uniform float lod; uniform vec2 texel; uniform int radius; uniform int prad; uniform float psz;\n' +
     'uniform int usePrev; uniform float lambda;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'float cost(vec2 d){\n' +
     '  float s = 0.0;\n' +
-    '  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {\n' +
+    '  for (int j = -prad; j <= prad; j++) for (int i = -prad; i <= prad; i++) {\n' +
     '    vec2 off = vec2(float(i), float(j)) * texel * psz;\n' +
     '    s += abs(textureLod(A, uv + off, lod).r - textureLod(B, uv + off + d, lod).r);\n' +
     '  }\n' +
-    '  return s;\n' +
+    '  float n = float(2 * prad + 1);\n' +
+    '  return s / (n * n);\n' +
     '}\n' +
     'void main(){\n' +
     '  vec2 base = usePrev == 1 ? textureLod(prevFlow, uv, 0.0).rg : vec2(0.0);\n' +
@@ -72,36 +81,58 @@
     '    float c = cost(d) + lambda * length(d / texel);\n' +
     '    if (c < best) { best = c; bd = d; }\n' +
     '  }\n' +
-    '  o = vec4(bd, best, 1.0);\n' +
+    '  float c0 = cost(bd);\n' +
+    '  float cxm = cost(bd - vec2(texel.x, 0.0)), cxp = cost(bd + vec2(texel.x, 0.0));\n' +
+    '  float cym = cost(bd - vec2(0.0, texel.y)), cyp = cost(bd + vec2(0.0, texel.y));\n' +
+    '  float dx = 0.0, dy = 0.0;\n' +
+    '  float denx = cxm - 2.0 * c0 + cxp, deny = cym - 2.0 * c0 + cyp;\n' +
+    '  if (denx > 1e-5) dx = clamp(0.5 * (cxm - cxp) / denx, -0.5, 0.5);\n' +
+    '  if (deny > 1e-5) dy = clamp(0.5 * (cym - cyp) / deny, -0.5, 0.5);\n' +
+    '  o = vec4(bd + vec2(dx, dy) * texel, c0, 1.0);\n' +
     '}\n';
 
+  // 그림 경계를 넘지 않는 가중 평균(매칭이 확실한 곳, 같은 색 영역 위주)
   var FS_SMOOTH = '#version 300 es\n' +
     'precision highp float;\n' +
-    'uniform sampler2D src; uniform vec2 texel;\n' +
+    'uniform sampler2D src; uniform sampler2D guide; uniform vec2 texel;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
+    '  float gc = textureLod(guide, uv, 0.0).r;\n' +
     '  vec2 acc = vec2(0.0); float ws = 0.0;\n' +
     '  for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {\n' +
-    '    vec4 f = texture(src, uv + vec2(float(i), float(j)) * texel);\n' +
-    '    float w = 1.0 / (1.0 + f.b * 20.0) / (1.0 + float(i * i + j * j) * 0.3);\n' +
+    '    vec2 q = uv + vec2(float(i), float(j)) * texel;\n' +
+    '    vec4 f = texture(src, q);\n' +
+    '    float g = textureLod(guide, q, 0.0).r;\n' +
+    '    float w = 1.0 / (1.0 + f.b * 150.0) * exp(-float(i * i + j * j) * 0.15) * exp(-abs(g - gc) * 25.0);\n' +
     '    acc += f.rg * w; ws += w;\n' +
     '  }\n' +
-    '  o = vec4(acc / ws, 0.0, 1.0);\n' +
+    '  o = vec4(acc / max(ws, 1e-6), 0.0, 1.0);\n' +
     '}\n';
 
+  // 양방향 흐름으로 t 시점 위치를 역추적하고, 앞뒤 흐름이 서로 맞지 않는 쪽(가려짐)은 덜 쓴다.
   var FS_INTERP = '#version 300 es\n' +
     'precision highp float;\n' +
-    'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D flow;\n' +
-    'uniform float t; uniform float occl;\n' +
+    'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D fab; uniform sampler2D fba;\n' +
+    'uniform float t; uniform vec2 px;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
-    '  vec2 f = texture(flow, uv).rg;\n' +
-    '  vec4 a = texture(FA, uv - t * f);\n' +
-    '  vec4 b = texture(FB, uv + (1.0 - t) * f);\n' +
-    '  float diff = (abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b)) / 3.0;\n' +
-    '  vec4 m = mix(a, b, t);\n' +
-    '  vec4 near = t < 0.5 ? a : b;\n' +
-    '  o = vec4(mix(m, near, smoothstep(occl * 0.5, occl, diff)).rgb, 1.0);\n' +
+    '  vec2 f = texture(fab, uv).rg;\n' +
+    '  f = texture(fab, uv - t * f).rg;\n' +
+    '  f = texture(fab, uv - t * f).rg;\n' +
+    '  vec2 pA = uv - t * f;\n' +
+    '  vec2 g = texture(fba, uv).rg;\n' +
+    '  g = texture(fba, uv - (1.0 - t) * g).rg;\n' +
+    '  g = texture(fba, uv - (1.0 - t) * g).rg;\n' +
+    '  vec2 pB = uv - (1.0 - t) * g;\n' +
+    '  vec4 a = texture(FA, pA);\n' +
+    '  vec4 b = texture(FB, pB);\n' +
+    '  vec2 fa = texture(fab, pA).rg;\n' +
+    '  float eA = length((fa + texture(fba, pA + fa).rg) * px);\n' +
+    '  vec2 gb = texture(fba, pB).rg;\n' +
+    '  float eB = length((gb + texture(fab, pB + gb).rg) * px);\n' +
+    '  float wA = (1.0 - t) * exp(-eA * eA * 0.02) + 1e-4;\n' +
+    '  float wB = t * exp(-eB * eB * 0.02) + 1e-4;\n' +
+    '  o = vec4((a.rgb * wA + b.rgb * wB) / (wA + wB), 1.0);\n' +
     '}\n';
 
   var FS_BLIT = '#version 300 es\n' +
@@ -168,16 +199,14 @@
     var i;
     if (capW) {
       for (i = 0; i < 3; i++) { gl.deleteTexture(frameTex[i]); gl.deleteTexture(lumaTex[i]); }
-      gl.deleteTexture(flowCoarseTex); gl.deleteTexture(flowFineTex); gl.deleteTexture(flowSmoothTex);
-      gl.deleteFramebuffer(lumaFbo); gl.deleteFramebuffer(flowCoarseFbo);
-      gl.deleteFramebuffer(flowFineFbo); gl.deleteFramebuffer(flowSmoothFbo);
+      for (i = 0; i < LEVELS.length; i++) { gl.deleteTexture(lvTex[i]); gl.deleteFramebuffer(lvFbo[i]); }
+      gl.deleteTexture(flowABTex); gl.deleteTexture(flowBATex);
+      gl.deleteFramebuffer(lumaFbo); gl.deleteFramebuffer(flowABFbo); gl.deleteFramebuffer(flowBAFbo);
     }
     capW = w; capH = h;
     lumaW = Math.max(1, Math.floor(capW / 4));
     lumaH = Math.max(1, Math.floor(capH / 4));
     var levels = 1 + Math.floor(Math.log(Math.max(lumaW, lumaH)) / Math.LN2);
-    coarseW = Math.max(1, lumaW >> 2); coarseH = Math.max(1, lumaH >> 2);
-    fineW = Math.max(1, lumaW >> 1); fineH = Math.max(1, lumaH >> 1);
     thumbW = Math.max(1, lumaW >> THUMB_LEVEL); thumbH = Math.max(1, lumaH >> THUMB_LEVEL);
     thumbBuf = new Uint8Array(thumbW * thumbH * 4);
     for (i = 0; i < 3; i++) {
@@ -186,12 +215,16 @@
       thumbs[i] = new Uint8Array(thumbW * thumbH);
     }
     lumaFbo = newFbo(lumaTex[0]);
-    flowCoarseTex = newTex(1, gl.RGBA16F, coarseW, coarseH, gl.LINEAR);
-    flowCoarseFbo = newFbo(flowCoarseTex);
-    flowFineTex = newTex(1, gl.RGBA16F, fineW, fineH, gl.LINEAR);
-    flowFineFbo = newFbo(flowFineTex);
-    flowSmoothTex = newTex(1, gl.RGBA16F, fineW, fineH, gl.LINEAR);
-    flowSmoothFbo = newFbo(flowSmoothTex);
+    for (i = 0; i < LEVELS.length; i++) {
+      lvW[i] = Math.max(1, lumaW >> LEVELS[i].lod);
+      lvH[i] = Math.max(1, lumaH >> LEVELS[i].lod);
+      lvTex[i] = newTex(1, gl.RGBA16F, lvW[i], lvH[i], gl.LINEAR);
+      lvFbo[i] = newFbo(lvTex[i]);
+    }
+    flowABTex = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
+    flowABFbo = newFbo(flowABTex);
+    flowBATex = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
+    flowBAFbo = newFbo(flowBATex);
     cur = -1; next = -1; dirty = true;
   }
 
@@ -245,6 +278,9 @@
       var r = thumbs[ref], d = 0;
       for (i = 0; i < n; i++) d += Math.abs(th[i] - r[i]);
       distinct = d > DUP * n;
+      sceneCut = d > SCENE_CUT * n;
+    } else {
+      sceneCut = false;
     }
     if (distinct) onDistinct(s);
   }
@@ -259,46 +295,46 @@
     var interval = now - lastArrival;
     lastArrival = now;
     segStart = now;
-    if (interval > MAX_INTERVAL) {
+    if (interval > MAX_INTERVAL || sceneCut) {
       segDur = 0;
     } else {
       segDur = interval;
-      computeFlow(cur, next);
+      computeFlow(cur, next, flowABFbo);
+      computeFlow(next, cur, flowBAFbo);
     }
   }
 
-  function computeFlow(a, b) {
-    var p = P.flow;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, flowCoarseFbo);
-    gl.viewport(0, 0, coarseW, coarseH);
+  function computeFlow(a, b, outFbo) {
+    var p = P.flow, i;
     gl.useProgram(p);
-    bind(0, lumaTex[a]); bind(1, lumaTex[b]); bind(2, flowSmoothTex);
     gl.uniform1i(U(p, 'A'), 0);
     gl.uniform1i(U(p, 'B'), 1);
     gl.uniform1i(U(p, 'prevFlow'), 2);
-    gl.uniform1f(U(p, 'lod'), 2);
-    gl.uniform2f(U(p, 'texel'), 1 / coarseW, 1 / coarseH);
-    gl.uniform1i(U(p, 'radius'), 6);
-    gl.uniform1f(U(p, 'psz'), 1.5);
-    gl.uniform1i(U(p, 'usePrev'), 0);
-    gl.uniform1f(U(p, 'lambda'), 0.01);
-    draw();
+    gl.uniform1f(U(p, 'lambda'), 0.002);
+    bind(0, lumaTex[a]);
+    bind(1, lumaTex[b]);
+    for (i = 0; i < LEVELS.length; i++) {
+      var L = LEVELS[i];
+      gl.bindFramebuffer(gl.FRAMEBUFFER, lvFbo[i]);
+      gl.viewport(0, 0, lvW[i], lvH[i]);
+      bind(2, i > 0 ? lvTex[i - 1] : lvTex[LEVELS.length - 1]);
+      gl.uniform1f(U(p, 'lod'), L.lod);
+      gl.uniform2f(U(p, 'texel'), 1 / lvW[i], 1 / lvH[i]);
+      gl.uniform1i(U(p, 'radius'), L.radius);
+      gl.uniform1i(U(p, 'prad'), L.prad);
+      gl.uniform1f(U(p, 'psz'), L.psz);
+      gl.uniform1i(U(p, 'usePrev'), i > 0 ? 1 : 0);
+      draw();
+    }
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, flowFineFbo);
-    gl.viewport(0, 0, fineW, fineH);
-    bind(2, flowCoarseTex);
-    gl.uniform1f(U(p, 'lod'), 1);
-    gl.uniform2f(U(p, 'texel'), 1 / fineW, 1 / fineH);
-    gl.uniform1i(U(p, 'radius'), 2);
-    gl.uniform1i(U(p, 'usePrev'), 1);
-    draw();
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, flowSmoothFbo);
-    gl.viewport(0, 0, fineW, fineH);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, outFbo);
+    gl.viewport(0, 0, lumaW, lumaH);
     gl.useProgram(P.smooth);
-    bind(0, flowFineTex);
+    bind(0, lvTex[LEVELS.length - 1]);
+    bind(1, lumaTex[a]);
     gl.uniform1i(U(P.smooth, 'src'), 0);
-    gl.uniform2f(U(P.smooth, 'texel'), 1 / fineW, 1 / fineH);
+    gl.uniform1i(U(P.smooth, 'guide'), 1);
+    gl.uniform2f(U(P.smooth, 'texel'), 1 / lumaW, 1 / lumaH);
     draw();
   }
 
@@ -355,12 +391,13 @@
     } else {
       var t = Math.max(0, Math.min(1, (now - segStart) / segDur));
       gl.useProgram(P.interp);
-      bind(0, frameTex[cur]); bind(1, frameTex[next]); bind(2, flowSmoothTex);
+      bind(0, frameTex[cur]); bind(1, frameTex[next]); bind(2, flowABTex); bind(3, flowBATex);
       gl.uniform1i(U(P.interp, 'FA'), 0);
       gl.uniform1i(U(P.interp, 'FB'), 1);
-      gl.uniform1i(U(P.interp, 'flow'), 2);
+      gl.uniform1i(U(P.interp, 'fab'), 2);
+      gl.uniform1i(U(P.interp, 'fba'), 3);
       gl.uniform1f(U(P.interp, 't'), t);
-      gl.uniform1f(U(P.interp, 'occl'), OCCL);
+      gl.uniform2f(U(P.interp, 'px'), capW, capH);
       draw();
     }
   }
