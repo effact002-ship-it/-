@@ -2,16 +2,21 @@
  * FrameBoost 웹 보간 스크립트 (애니메이션 특화)
  *
  * 페이지의 <video>에서 새 그림을 받아(WebGL2) 움직임을 계산하고,
- * 화면 전체를 덮는 캔버스에 디스플레이 주사율로 중간 프레임을 그린다.
+ * 화면 전체 캔버스에 디스플레이 주사율로 중간 프레임을 그린다.
  * 영상 원본은 그대로 재생(소리 포함)되고, 화면만 캔버스로 대체된다.
  *
+ * 시간 처리
+ *  - 새 프레임은 GPU에서 썸네일을 비동기로 읽어(기다리지 않음) 같은 그림 반복인지 판정한다.
+ *  - 서로 다른 그림 A, B가 생기면 'A가 보였던 시각 ~ B가 보였던 시각' 구간을 일정한 지연(L)만큼 늦춰
+ *    A->B로 보간한다. 구간이 서로 딱 이어지므로 2·3프레임 유지 리듬이 바뀌어도 끊김이 없다.
+ *
  * 애니 특화 처리
- *  1) 타이밍: 영상에 기록된 프레임 시각(mediaTime)으로 구간 길이를 정해 2·3프레임 유지 리듬을 정확히 따른다.
- *  2) 카메라 패닝: CPU에서 화면 전체 이동량을 먼저 구해 움직임 탐색의 출발점으로 쓰고, 배경 떨림을 잡는다.
- *  3) 선화 보호: 윤곽선 부근에서 두 그림이 어긋나면 섞지 않고 한쪽 그림을 써서 겹선을 막는다.
- *  4) 고정 영역 보호: 두 그림에서 같은 자리의 색이 같으면(자막, 로고, 테두리) 일그러뜨리지 않는다.
- *  5) 연출 감지: 장면 전환, 화면 번쩍임은 보간하지 않는다.
- *  6) 품질 설정: 자동/고품질/균형/절전. 자동은 버벅이면 한 단계씩 낮춘다.
+ *  1) 카메라 패닝: CPU에서 화면 전체 이동량을 구해 움직임 탐색의 출발점으로 쓰고 배경 떨림을 잡는다.
+ *  2) 선화 보호: 윤곽선 부근에서 두 그림이 어긋나면 섞지 않고 한쪽 그림을 쓴다.
+ *  3) 고정 영역 보호: 같은 자리 색이 두 그림에서 같으면(자막, 로고, 테두리) 그대로 둔다.
+ *  4) 불확실한 곳(이펙트, 가려짐)은 억지로 늘이지 않고 가까운 원본 그림을 쓴다.
+ *  5) 장면 전환은 건너뛴다.
+ *  6) 품질: 자동/고품질/균형/절전. 자동은 화면 갱신이 밀리면 한 단계씩 낮춘다.
  */
 (function () {
   'use strict';
@@ -20,13 +25,14 @@
 
   // ---------------------------------------------------------------- 설정값
 
-  var MAX_INTERVAL = 260;   // ms. 그림 간격이 이보다 길면(일시정지, 탐색, 긴 정지 컷) 보간 없이 전환
+  var MAX_INTERVAL = 260;   // ms. 그림 간격이 이보다 길면(일시정지, 탐색, 긴 정지 컷) 보간하지 않음
   var DUP = 0.8;            // 썸네일 평균 차이(0~255) 이하면 같은 그림(유지 프레임)
-  var THUMB_LEVEL = 3;      // 썸네일 = 밝기 텍스처의 3단계 밉
+  var THUMB_LEVEL = 3;
   var BLACK_FRAMES = 30;
-  var SCENE_CUT = 28;       // 화면 이동을 보정한 뒤에도 평균 차이가 이보다 크면 장면 전환
-  var FLASH = 18;           // 평균 밝기가 이만큼 바뀌면 번쩍임 연출
-  var GLOBAL_SEARCH = 10;   // 썸네일 기준 화면 이동 탐색 반경(픽셀)
+  var SCENE_CUT = 45;       // 화면 이동 보정 후에도 평균 차이가 이보다 크면 장면 전환
+  var GLOBAL_SEARCH = 10;
+  var NSLOT = 8, NSET = 3;
+  var TARGETS = [120, 144, 90, 60];
 
   var PRESETS = {
     high:     { name: '고품질', div: 3 },
@@ -34,7 +40,7 @@
     saver:    { name: '절전', div: 6 }
   };
   var ORDER = ['high', 'balanced', 'saver'];
-  var LEVELS = [ // 거친 단계부터: 밉 단계, 탐색 반경, 패치 반경, 패치 간격
+  var LEVELS = [
     { lod: 3, radius: 6, prad: 1, psz: 1.0 },
     { lod: 2, radius: 2, prad: 1, psz: 1.0 },
     { lod: 1, radius: 2, prad: 1, psz: 1.5 },
@@ -44,34 +50,35 @@
   // ---------------------------------------------------------------- 상태
 
   var running = false, interpOn = true;
-  var video = null, canvas = null, ui = null, statsEl = null, interpBtn = null, playBtn = null, qualityBtn = null;
-  var gl = null, P = {}, raf = 0, vfc = 0, hideTimer = 0;
-  var qualityMode = 'auto', autoLevel = 'balanced';
-  var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH;
-  var frameTex = [], lumaTex = [], thumbs = [], thumbMean = [], lumaFbo, thumbBuf;
+  var video = null, canvas = null, gl = null, P = {}, raf = 0, vfc = 0;
+  var qualityMode = 'auto', autoLevel = 'balanced', targetFps = 120, fillMode = false, osdOn = true;
+  var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, levels = 1;
+  var slots = [], sets = [], pending = [], pairs = [], lastDistinct = -1;
+  var lumaFbo = null, thumbBuf = null;
   var lvTex = [], lvFbo = [], lvW = [], lvH = [];
-  var flowABTex, flowABFbo, flowBATex, flowBAFbo, maskTex, maskFbo;
-  var cur = -1, next = -1, lastMedia = 0, segStart = 0, segDur = 0, dirty = true, wasSeg = false;
-  var gShift = [0, 0];      // 이번 구간의 화면 전체 이동량(uv 단위, A->B)
-  var srcCount = 0, outCount = 0, statT0 = 0, blackCount = 0, lastVfc = 0, lastTime = -1;
-  var lastRaf = 0, minFrameMs = 1e9, lateCount = 0, rafCount = 0, perfT0 = 0;
-  var container = null, containerCss = '', videoCss = '', subEl = null, subTimer = 0, lastSub = '';
-  var backdrop = null, osdEl = null, osdOn = true, fillMode = false, fitBtn = null, osdBtn = null;
-  var interpCount = 0, cutCount = 0, cutTotal = 0, flowMs = 0, flowN = 0;
-  var targetFps = 120, lastDraw = 0, targetBtn = null;
-  var TARGETS = [120, 144, 90, 60];
+  var latency = 110, recentDur = [];
+  var dirty = true, lastDraw = 0, lastVfc = 0, lastTime = -1, blackCount = 0;
+  // 통계
+  var srcCount = 0, outCount = 0, interpCount = 0, rafCount = 0, cutTotal = 0, statT0 = 0;
+  var minFrameMs = 1e9, lastRaf = 0, slowSecs = 0, rafPerSec = 0, slowHint = false;
 
   function bridge() { return window.FBAndroid; }
   function toast(m) { try { if (bridge()) bridge().toast(m); } catch (e) {} }
   function setMode(on) { try { if (bridge()) bridge().onMode(on); } catch (e) {} }
-  function loadQuality() {
-    try { if (bridge()) { var q = bridge().getPref('quality'); if (q) qualityMode = q; } } catch (e) {}
-    if (qualityMode !== 'auto' && !PRESETS[qualityMode]) qualityMode = 'auto';
-  }
-  function saveQuality() { try { if (bridge()) bridge().setPref('quality', qualityMode); } catch (e) {} }
-  function getPref(k) { try { return bridge() ? bridge().getPref(k) : ''; } catch (e) { return ''; } }
+  function getPref(k) { try { return bridge() ? (bridge().getPref(k) || '') : ''; } catch (e) { return ''; } }
   function setPref(k, v) { try { if (bridge()) bridge().setPref(k, v); } catch (e) {} }
+  function applyRefresh() { try { if (bridge()) bridge().setRefresh(targetFps); } catch (e) {} }
   function activePreset() { return qualityMode === 'auto' ? autoLevel : qualityMode; }
+
+  function loadPrefs() {
+    qualityMode = getPref('quality') || 'auto';
+    if (qualityMode !== 'auto' && !PRESETS[qualityMode]) qualityMode = 'auto';
+    autoLevel = 'balanced';
+    targetFps = parseInt(getPref('target'), 10) || 120;
+    if (TARGETS.indexOf(targetFps) < 0) targetFps = 120;
+    fillMode = getPref('fill') === '1';
+    osdOn = getPref('osd') !== '0';
+  }
 
   // ---------------------------------------------------------------- 셰이더
 
@@ -239,10 +246,10 @@
     return p;
   }
   function U(p, n) { if (!(n in p.u)) p.u[n] = gl.getUniformLocation(p, n); return p.u[n]; }
-  function newTex(levels, fmt, w, h, minF) {
+  function newTex(lv, fmt, w, h, minF) {
     var t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.texStorage2D(gl.TEXTURE_2D, levels, fmt, w, h);
+    gl.texStorage2D(gl.TEXTURE_2D, lv, fmt, w, h);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minF);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -275,15 +282,33 @@
     capW = capH = 0;
   }
 
+  // ---------------------------------------------------------------- 작업용 텍스처
+
   function freeTextures() {
     if (!capW) return;
     var i;
-    for (i = 0; i < 3; i++) { gl.deleteTexture(frameTex[i]); gl.deleteTexture(lumaTex[i]); }
-    for (i = 0; i < LEVELS.length; i++) { gl.deleteTexture(lvTex[i]); gl.deleteFramebuffer(lvFbo[i]); }
-    gl.deleteTexture(flowABTex); gl.deleteTexture(flowBATex);
-    gl.deleteFramebuffer(lumaFbo); gl.deleteFramebuffer(flowABFbo); gl.deleteFramebuffer(flowBAFbo);
-    gl.deleteTexture(maskTex); gl.deleteFramebuffer(maskFbo);
+    for (i = 0; i < slots.length; i++) {
+      var sl = slots[i];
+      gl.deleteTexture(sl.tex); gl.deleteTexture(sl.luma); gl.deleteBuffer(sl.pbo);
+      if (sl.fence) gl.deleteSync(sl.fence);
+    }
+    for (i = 0; i < sets.length; i++) {
+      var st = sets[i];
+      gl.deleteTexture(st.ab); gl.deleteTexture(st.ba); gl.deleteTexture(st.mask);
+      gl.deleteFramebuffer(st.abFbo); gl.deleteFramebuffer(st.baFbo); gl.deleteFramebuffer(st.maskFbo);
+    }
+    for (i = 0; i < lvTex.length; i++) { gl.deleteTexture(lvTex[i]); gl.deleteFramebuffer(lvFbo[i]); }
+    gl.deleteFramebuffer(lumaFbo);
+    slots = []; sets = []; lvTex = []; lvFbo = [];
     capW = capH = 0;
+  }
+
+  function resetTimeline() {
+    pending = []; pairs = []; lastDistinct = -1; dirty = true;
+    for (var i = 0; i < slots.length; i++) {
+      if (slots[i].fence) { gl.deleteSync(slots[i].fence); slots[i].fence = null; }
+      slots[i].state = 'free';
+    }
   }
 
   function alloc(w, h) {
@@ -292,37 +317,60 @@
     procDiv = PRESETS[activePreset()].div;
     lumaW = Math.max(8, Math.floor(capW / procDiv));
     lumaH = Math.max(8, Math.floor(capH / procDiv));
-    var levels = 1 + Math.floor(Math.log(Math.max(lumaW, lumaH)) / Math.LN2);
+    levels = 1 + Math.floor(Math.log(Math.max(lumaW, lumaH)) / Math.LN2);
     thumbW = Math.max(1, lumaW >> THUMB_LEVEL);
     thumbH = Math.max(1, lumaH >> THUMB_LEVEL);
     thumbBuf = new Uint8Array(thumbW * thumbH * 4);
     var i;
-    for (i = 0; i < 3; i++) {
-      frameTex[i] = newTex(1, gl.RGBA8, capW, capH, gl.LINEAR);
-      lumaTex[i] = newTex(levels, gl.R8, lumaW, lumaH, gl.LINEAR_MIPMAP_NEAREST);
-      thumbs[i] = new Uint8Array(thumbW * thumbH);
-      thumbMean[i] = 0;
+    for (i = 0; i < NSLOT; i++) {
+      var pbo = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, thumbW * thumbH * 4, gl.STREAM_READ);
+      slots.push({
+        tex: newTex(1, gl.RGBA8, capW, capH, gl.LINEAR),
+        luma: newTex(levels, gl.R8, lumaW, lumaH, gl.LINEAR_MIPMAP_NEAREST),
+        thumb: new Uint8Array(thumbW * thumbH),
+        pbo: pbo, fence: null, state: 'free', mean: 0, media: 0, disp: 0
+      });
     }
-    lumaFbo = newFbo(lumaTex[0]);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    lumaFbo = newFbo(slots[0].luma);
     for (i = 0; i < LEVELS.length; i++) {
       lvW[i] = Math.max(1, lumaW >> LEVELS[i].lod);
       lvH[i] = Math.max(1, lumaH >> LEVELS[i].lod);
       lvTex[i] = newTex(1, gl.RGBA16F, lvW[i], lvH[i], gl.LINEAR);
       lvFbo[i] = newFbo(lvTex[i]);
     }
-    flowABTex = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
-    flowABFbo = newFbo(flowABTex);
-    flowBATex = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
-    flowBAFbo = newFbo(flowBATex);
-    maskTex = newTex(1, gl.RGBA8, capW, capH, gl.LINEAR);
-    maskFbo = newFbo(maskTex);
-    cur = -1; next = -1; dirty = true;
+    for (i = 0; i < NSET; i++) {
+      var ab = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
+      var ba = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
+      var mk = newTex(1, gl.RGBA8, capW, capH, gl.LINEAR);
+      sets.push({ ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk) });
+    }
+    resetTimeline();
     resize();
+  }
+
+  function slotUsed(i) {
+    if (i === lastDistinct || slots[i].state === 'pending') return true;
+    for (var k = 0; k < pairs.length; k++) if (pairs[k].a === i || pairs[k].b === i) return true;
+    return false;
+  }
+  function freeSlot() {
+    for (var i = 0; i < slots.length; i++) if (!slotUsed(i)) return i;
+    return -1;
+  }
+  function freeSet() {
+    for (var i = 0; i < sets.length; i++) {
+      var used = false;
+      for (var k = 0; k < pairs.length; k++) if (pairs[k].set === i) used = true;
+      if (!used) return i;
+    }
+    return -1;
   }
 
   // ---------------------------------------------------------------- 화면 전체 이동량(카메라 패닝) - CPU
 
-  /** 썸네일 a를 (dx,dy)만큼 옮겼을 때 b와의 평균 차이. 겹치는 영역만 비교. */
   function shiftCost(a, b, dx, dy) {
     var w = thumbW, h = thumbH, s = 0, n = 0;
     var x0 = Math.max(0, -dx), x1 = Math.min(w, w - dx), y0 = Math.max(0, -dy), y1 = Math.min(h, h - dy);
@@ -341,8 +389,7 @@
       var c = shiftCost(a, b, x, y) + 0.03 * Math.sqrt(x * x + y * y);
       if (c < best) { best = c; bx = x; by = y; }
     }
-    var c0 = shiftCost(a, b, bx, by);
-    var fx = bx, fy = by;
+    var c0 = shiftCost(a, b, bx, by), fx = bx, fy = by;
     var cxm = shiftCost(a, b, bx - 1, by), cxp = shiftCost(a, b, bx + 1, by);
     var cym = shiftCost(a, b, bx, by - 1), cyp = shiftCost(a, b, bx, by + 1);
     var dnx = cxm - 2 * c0 + cxp, dny = cym - 2 * c0 + cyp;
@@ -351,20 +398,18 @@
     return [fx, fy, c0];
   }
 
-  // ---------------------------------------------------------------- 프레임 입력
+  // ---------------------------------------------------------------- 프레임 입력 (기다리지 않는 구조)
 
-  function writeSlot() {
-    for (var i = 0; i < 3; i++) if (i !== cur && i !== next) return i;
-    return 0;
-  }
-
-  function ingest(mediaTime, dispTime) {
+  function ingest(media, disp) {
     var w = video.videoWidth, h = video.videoHeight;
     if (!w || !h) return;
     if (w !== capW || h !== capH || procDiv !== PRESETS[activePreset()].div) alloc(w, h);
-    var s = writeSlot();
+    pollPending();
+    var s = freeSlot();
+    if (s < 0) return; // 처리가 밀리면 이번 프레임은 건너뜀
+    var sl = slots[s];
 
-    bind(0, frameTex[s]);
+    bind(0, sl.tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     try {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
@@ -375,78 +420,101 @@
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, lumaFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, lumaTex[s], 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sl.luma, 0);
     gl.viewport(0, 0, lumaW, lumaH);
     gl.useProgram(P.luma);
-    bind(0, frameTex[s]);
+    bind(0, sl.tex);
     gl.uniform1i(U(P.luma, 'tex'), 0);
     gl.uniform2f(U(P.luma, 'texel'), 1 / capW, 1 / capH);
     gl.uniform1f(U(P.luma, 'span'), procDiv / 3);
     draw();
-    bind(0, lumaTex[s]);
+    bind(0, sl.luma);
     gl.generateMipmap(gl.TEXTURE_2D);
 
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, lumaTex[s], THUMB_LEVEL);
-    gl.readPixels(0, 0, thumbW, thumbH, gl.RGBA, gl.UNSIGNED_BYTE, thumbBuf);
-    var n = thumbW * thumbH, th = thumbs[s], sum = 0, i;
-    for (i = 0; i < n; i++) { th[i] = thumbBuf[i * 4]; sum += th[i]; }
-    thumbMean[s] = sum / n;
-
-    if (sum < n * 3 && !video.paused) {
-      if (++blackCount === BLACK_FRAMES) toast('영상이 검게 읽혀요. DRM으로 보호된 영상이면 보간할 수 없어요.');
-    } else {
-      blackCount = 0;
-    }
-
-    var ref = next >= 0 ? next : cur;
-    if (ref >= 0) {
-      var r = thumbs[ref], d = 0;
-      for (i = 0; i < n; i++) d += Math.abs(th[i] - r[i]);
-      if (d <= DUP * n) return; // 같은 그림 유지 프레임
-    }
-    onDistinct(s, mediaTime, dispTime);
+    // 썸네일을 PBO로 비동기 복사 -> 나중에 완료되면 읽는다(GPU를 기다리지 않음)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sl.luma, THUMB_LEVEL);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, sl.pbo);
+    gl.readPixels(0, 0, thumbW, thumbH, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    sl.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    sl.state = 'pending';
+    sl.media = media;
+    sl.disp = disp;
+    pending.push(s);
   }
 
-  function onDistinct(s, mediaTime, dispTime) {
+  function pollPending() {
+    while (pending.length) {
+      var s = pending[0], sl = slots[s];
+      if (gl.getSyncParameter(sl.fence, gl.SYNC_STATUS) !== gl.SIGNALED) break;
+      gl.deleteSync(sl.fence);
+      sl.fence = null;
+      pending.shift();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, sl.pbo);
+      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, thumbBuf);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      var n = thumbW * thumbH, th = sl.thumb, sum = 0, i;
+      for (i = 0; i < n; i++) { th[i] = thumbBuf[i * 4]; sum += th[i]; }
+      sl.mean = sum / n;
+      sl.state = 'free';
+
+      if (sum < n * 3 && !video.paused) {
+        if (++blackCount === BLACK_FRAMES) toast('영상이 검게 읽혀요. DRM으로 보호된 영상이면 보간할 수 없어요.');
+      } else {
+        blackCount = 0;
+      }
+
+      if (lastDistinct >= 0) {
+        var r = slots[lastDistinct].thumb, d = 0;
+        for (i = 0; i < n; i++) d += Math.abs(th[i] - r[i]);
+        if (d <= DUP * n) continue; // 같은 그림 유지 프레임
+      }
+      onDistinct(s);
+    }
+  }
+
+  function onDistinct(b) {
     srcCount++;
     dirty = true;
-    if (cur < 0) { cur = s; lastMedia = mediaTime; return; }
-    if (next >= 0) cur = next;
-    next = s;
-
+    var a = lastDistinct;
+    lastDistinct = b;
+    if (a < 0) return;
+    var A = slots[a], B = slots[b];
     var rate = video.playbackRate || 1;
-    var md = (mediaTime - lastMedia) * 1000 / rate;   // 영상 기준 그림 간격(ms)
-    lastMedia = mediaTime;
-    segStart = dispTime;
+    var dur = (B.media - A.media) * 1000 / rate;
 
-    var cut = false;
-    if (!(md > 0) || md > MAX_INTERVAL) cut = true;
-    if (!cut && Math.abs(thumbMean[next] - thumbMean[cur]) > FLASH) cut = true;   // 번쩍임
-    var gm = cut ? [0, 0, 0] : globalMotion(thumbs[cur], thumbs[next]);
-    if (!cut && gm[2] > SCENE_CUT) cut = true;                                   // 장면 전환
+    var cut = !(dur > 0) || dur > MAX_INTERVAL;
+    var gm = [0, 0, 0];
+    if (!cut) {
+      gm = globalMotion(A.thumb, B.thumb);
+      if (gm[2] > SCENE_CUT) { cut = true; cutTotal++; }
+    }
 
-    if (cut) {
-      segDur = 0;
-      cutCount++;
-      cutTotal++;
+    if (!(dur > 0) || dur > MAX_INTERVAL) {
+      // 일시정지/탐색 뒤: 시간축을 새로 시작
+      pairs = [];
       return;
     }
-    segDur = md;
-    gShift = [gm[0] / thumbW, gm[1] / thumbH];
-    var t0 = performance.now();
-    computeFlow(cur, next, flowABFbo, gShift);
-    computeFlow(next, cur, flowBAFbo, [-gShift[0], -gShift[1]]);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, maskFbo);
-    gl.viewport(0, 0, capW, capH);
-    gl.useProgram(P.mask);
-    bind(0, frameTex[cur]); bind(1, frameTex[next]);
-    gl.uniform1i(U(P.mask, 'FA'), 0);
-    gl.uniform1i(U(P.mask, 'FB'), 1);
-    gl.uniform2f(U(P.mask, 'tx'), 1 / capW, 1 / capH);
-    draw();
-    flowMs += performance.now() - t0;
-    flowN++;
+    // 지연(L): 최근 그림 간격 중 가장 긴 것 + 여유. 늘어날 땐 바로, 줄어들 땐 천천히.
+    recentDur.push(dur);
+    if (recentDur.length > 16) recentDur.shift();
+    var want = Math.min(200, Math.max(60, Math.max.apply(null, recentDur) + 30));
+    latency = want > latency ? want : latency * 0.97 + want * 0.03;
+
+    var set = cut ? -1 : freeSet();
+    if (!cut && set >= 0) {
+      var gs = [gm[0] / thumbW, gm[1] / thumbH];
+      computeFlow(a, b, sets[set].abFbo, gs);
+      computeFlow(b, a, sets[set].baFbo, [-gs[0], -gs[1]]);
+      computeMask(a, b, sets[set]);
+    }
+    var start = A.disp + latency, end = B.disp + latency;
+    var now = performance.now();
+    if (pairs.length) start = Math.max(start, pairs[pairs.length - 1].end);
+    if (end <= now) { pairs = []; return; } // 너무 늦게 도착: 건너뜀
+    pairs.push({ a: a, b: b, set: set, start: start, end: end });
   }
 
   function computeFlow(a, b, outFbo, gs) {
@@ -457,8 +525,8 @@
     gl.uniform1i(U(p, 'prevFlow'), 2);
     gl.uniform1f(U(p, 'lambda'), 0.002);
     gl.uniform2f(U(p, 'gbase'), gs[0], gs[1]);
-    bind(0, lumaTex[a]);
-    bind(1, lumaTex[b]);
+    bind(0, slots[a].luma);
+    bind(1, slots[b].luma);
     for (i = 0; i < LEVELS.length; i++) {
       var L = LEVELS[i];
       gl.bindFramebuffer(gl.FRAMEBUFFER, lvFbo[i]);
@@ -472,17 +540,27 @@
       gl.uniform1i(U(p, 'usePrev'), i > 0 ? 1 : 0);
       draw();
     }
-
     gl.bindFramebuffer(gl.FRAMEBUFFER, outFbo);
     gl.viewport(0, 0, lumaW, lumaH);
     gl.useProgram(P.smooth);
     bind(0, lvTex[LEVELS.length - 1]);
-    bind(1, lumaTex[a]);
+    bind(1, slots[a].luma);
     gl.uniform1i(U(P.smooth, 'src'), 0);
     gl.uniform1i(U(P.smooth, 'guide'), 1);
     gl.uniform2f(U(P.smooth, 'texel'), 1 / lumaW, 1 / lumaH);
     gl.uniform2f(U(P.smooth, 'gflow'), gs[0], gs[1]);
     gl.uniform2f(U(P.smooth, 'cap'), capW, capH);
+    draw();
+  }
+
+  function computeMask(a, b, st) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, st.maskFbo);
+    gl.viewport(0, 0, capW, capH);
+    gl.useProgram(P.mask);
+    bind(0, slots[a].tex); bind(1, slots[b].tex);
+    gl.uniform1i(U(P.mask, 'FA'), 0);
+    gl.uniform1i(U(P.mask, 'FB'), 1);
+    gl.uniform2f(U(P.mask, 'tx'), 1 / capW, 1 / capH);
     draw();
   }
 
@@ -501,107 +579,97 @@
     if (!running) return;
     raf = requestAnimationFrame(loop);
     var now = performance.now();
+    rafCount++;
+    if (lastRaf) { var dtf = ts - lastRaf; if (dtf > 2 && dtf < minFrameMs) minFrameMs = dtf; }
+    lastRaf = ts;
 
-    // 프레임 콜백이 오지 않는 환경 대비: 재생 중인데 300ms 넘게 소식이 없으면 직접 읽는다
     if (!video.paused && now - lastVfc > 300 && video.currentTime !== lastTime) {
       lastTime = video.currentTime;
       ingest(video.currentTime, now);
     }
+    if (capW) pollPending();
 
-    var inSeg = interpOn && cur >= 0 && next >= 0 && segDur > 0 && now >= segStart && now - segStart < segDur;
-    var waiting = interpOn && cur >= 0 && next >= 0 && segDur > 0 && now < segStart;
-    // 목표 fps보다 화면 주사율이 높으면 그만큼 건너뛴다
-    var tooSoon = inSeg && !dirty && now - lastDraw < 1000 / targetFps - 2;
-    if ((inSeg || waiting || dirty || wasSeg) && !tooSoon) {
+    // 끝난 구간 정리
+    while (pairs.length > 1 && pairs[0].end <= now) pairs.shift();
+    var p = pairs.length ? pairs[0] : null;
+    var animating = !!p && interpOn && p.set >= 0 && now >= p.start && now < p.end;
+    var busy = !!p && now < pairs[pairs.length - 1].end + 20;
+
+    var tooSoon = !dirty && now - lastDraw < 1000 / targetFps - 2;
+    if ((busy || dirty) && !tooSoon) {
       lastDraw = now;
       dirty = false;
-      wasSeg = inSeg || waiting;
-      render(inSeg, waiting, now);
+      render(p, now);
       outCount++;
-      if (inSeg) interpCount++;
+      if (animating) interpCount++;
     }
 
-    trackPerformance(ts, inSeg);
-
-    if (now - statT0 >= 1000) {
-      var line = '원본 ' + srcCount + ' / 출력 ' + outCount + 'fps';
-      if (statsEl) statsEl.textContent = line;
-      updateOsd();
-      srcCount = 0; outCount = 0; interpCount = 0; cutCount = 0; flowMs = 0; flowN = 0; statT0 = now;
-    }
+    if (now - statT0 >= 1000) secondTick(now);
   }
 
-  /** 자동 품질: 보간 중 화면 갱신이 자주 밀리면 한 단계 낮춘다. */
-  function trackPerformance(ts, inSeg) {
-    if (lastRaf) {
-      var dtf = ts - lastRaf;
-      if (dtf > 0 && dtf < minFrameMs) minFrameMs = dtf;
-      if (inSeg) {
-        rafCount++;
-        if (dtf > minFrameMs * 1.8) lateCount++;
-      }
-    }
-    lastRaf = ts;
-    if (!perfT0) perfT0 = ts;
-    if (ts - perfT0 > 3000) {
-      if (qualityMode === 'auto' && rafCount > 60 && lateCount / rafCount > 0.15) {
-        var i = ORDER.indexOf(autoLevel);
-        if (i < ORDER.length - 1) {
-          autoLevel = ORDER[i + 1];
-          updateQualityLabel();
-        }
-      }
-      perfT0 = ts; rafCount = 0; lateCount = 0;
-    }
-  }
-
-  function render(inSeg, waiting, now) {
+  function render(p, now) {
     var W = canvas.width, H = canvas.height;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, W, H);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    if (cur < 0 || !capW) return;
+    if (!capW || lastDistinct < 0) return;
 
     var va = capW / capH, oa = W / H, vw, vh;
     if ((va > oa) !== fillMode) { vw = W; vh = Math.round(W / va); } else { vh = H; vw = Math.round(H * va); }
     gl.viewport(Math.floor((W - vw) / 2), Math.floor((H - vh) / 2), vw, vh);
 
-    if (next < 0) {
-      blit(cur);
-    } else if (waiting) {
-      blit(cur);
-    } else if (!inSeg) {
-      blit(next);
-    } else {
-      var t = Math.max(0, Math.min(1, (now - segStart) / segDur));
-      gl.useProgram(P.interp);
-      bind(0, frameTex[cur]); bind(1, frameTex[next]); bind(2, flowABTex); bind(3, flowBATex); bind(4, maskTex);
-      gl.uniform1i(U(P.interp, 'FA'), 0);
-      gl.uniform1i(U(P.interp, 'FB'), 1);
-      gl.uniform1i(U(P.interp, 'fab'), 2);
-      gl.uniform1i(U(P.interp, 'fba'), 3);
-      gl.uniform1i(U(P.interp, 'mask'), 4);
-      gl.uniform1f(U(P.interp, 't'), t);
-      gl.uniform2f(U(P.interp, 'px'), capW, capH);
-      draw();
-    }
+    if (!p) { blit(lastDistinct); return; }
+    if (now < p.start) { blit(p.a); return; }
+    if (now >= p.end) { blit(p.b); return; }
+    if (!interpOn || p.set < 0) { blit(p.a); return; } // 보간 OFF / 장면 전환: 원래 타이밍대로
+    var t = (now - p.start) / (p.end - p.start);
+    var st = sets[p.set];
+    gl.useProgram(P.interp);
+    bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.ab); bind(3, st.ba); bind(4, st.mask);
+    gl.uniform1i(U(P.interp, 'FA'), 0);
+    gl.uniform1i(U(P.interp, 'FB'), 1);
+    gl.uniform1i(U(P.interp, 'fab'), 2);
+    gl.uniform1i(U(P.interp, 'fba'), 3);
+    gl.uniform1i(U(P.interp, 'mask'), 4);
+    gl.uniform1f(U(P.interp, 't'), Math.max(0, Math.min(1, t)));
+    gl.uniform2f(U(P.interp, 'px'), capW, capH);
+    draw();
   }
 
   function blit(s) {
     gl.useProgram(P.blit);
-    bind(0, frameTex[s]);
+    bind(0, slots[s].tex);
     gl.uniform1i(U(P.blit, 'tex'), 0);
     draw();
   }
 
-  /** 캔버스 해상도는 화면 크기 기준이되, 영상 해상도보다 크게 잡지 않는다(확대는 화면 합성기가 처리). */
+  /** 1초마다: 통계 표시, 자동 품질 조절 */
+  function secondTick(now) {
+    rafPerSec = rafCount;
+    var hz = minFrameMs < 1e8 ? 1000 / minFrameMs : 60;
+    var playingAnim = !video.paused && pairs.length > 0;
+    if (playingAnim && rafPerSec < hz * 0.7) slowSecs++; else slowSecs = 0;
+    slowHint = false;
+    if (slowSecs >= 2) {
+      if (qualityMode === 'auto') {
+        var i = ORDER.indexOf(autoLevel);
+        if (i < ORDER.length - 1) { autoLevel = ORDER[i + 1]; updateLabels(); }
+        slowSecs = 0;
+      } else {
+        slowHint = true;
+      }
+    }
+    updateOsd(hz);
+    if (timeLabel && !seeking) updateSeek();
+    srcCount = 0; outCount = 0; interpCount = 0; rafCount = 0; statT0 = now;
+  }
+
   function resize() {
     if (!canvas) return;
     var r = canvas.getBoundingClientRect();
     var cw = Math.max(1, r.width || window.innerWidth), ch = Math.max(1, r.height || window.innerHeight);
-    var dpr = window.devicePixelRatio || 1;
-    var scale = dpr;
+    var dpr = window.devicePixelRatio || 1, scale = dpr;
     if (capW && capH) scale = Math.min(dpr, Math.max(1, Math.max(capW / cw, capH / ch)));
     var w = Math.round(cw * scale), h = Math.round(ch * scale);
     if (canvas.width !== w) canvas.width = w;
@@ -609,85 +677,131 @@
     dirty = true;
   }
 
-  // ---------------------------------------------------------------- 조작 막대
+  // ---------------------------------------------------------------- 조작 화면
 
-  function button(text, fn) {
-    var b = document.createElement('button');
+  var fab = null, panel = null, osdEl = null, subEl = null, backdrop = null;
+  var playBtn = null, interpBtn = null, qualityBtn = null, targetBtn = null, fitBtn = null, osdBtn = null;
+  var seekBar = null, timeLabel = null, seeking = false, hideTimer = 0, subTimer = 0, lastSub = '';
+
+  var BTN_CSS = 'all:initial;font:15px sans-serif;color:#fff;background:#3a3a3a;border-radius:8px;' +
+    'padding:10px 14px;margin:4px;cursor:pointer;white-space:nowrap;';
+
+  function el(tag, css) { var e = document.createElement(tag); e.style.cssText = css; return e; }
+
+  function btn(text, fn) {
+    var b = el('button', BTN_CSS);
     b.textContent = text;
-    b.style.cssText = 'all:initial;font:14px sans-serif;color:#fff;background:#333;border-radius:6px;' +
-      'padding:8px 12px;margin:0 4px;cursor:pointer;';
-    b.addEventListener('click', function (e) { e.stopPropagation(); fn(); showUi(); });
+    b.addEventListener('click', function (e) { e.stopPropagation(); fn(); updateLabels(); keepPanel(); });
     return b;
   }
 
-  function updateQualityLabel() {
-    if (!qualityBtn) return;
-    qualityBtn.textContent = qualityMode === 'auto'
-      ? '품질: 자동(' + PRESETS[autoLevel].name + ')'
-      : '품질: ' + PRESETS[qualityMode].name;
+  function fmt(sec) {
+    if (!isFinite(sec) || sec < 0) sec = 0;
+    var s = Math.floor(sec), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
+    return (h ? h + ':' + (m < 10 ? '0' : '') : '') + m + ':' + (x < 10 ? '0' : '') + x;
   }
 
   function buildUi() {
-    ui = document.createElement('div');
-    ui.style.cssText = 'all:initial;position:fixed;left:0;right:0;bottom:0;z-index:2147483647;display:none;' +
-      'align-items:center;flex-wrap:wrap;padding:10px;background:rgba(0,0,0,0.7);font:14px sans-serif;color:#fff;';
-    playBtn = button('일시정지', function () { if (video.paused) video.play(); else video.pause(); updatePlay(); });
-    ui.appendChild(playBtn);
-    ui.appendChild(button('-10초', function () { video.currentTime = Math.max(0, video.currentTime - 10); }));
-    ui.appendChild(button('+10초', function () { video.currentTime = video.currentTime + 10; }));
-    interpBtn = button('보간 ON', function () {
-      interpOn = !interpOn;
-      interpBtn.textContent = interpOn ? '보간 ON' : '보간 OFF';
-      dirty = true;
+    // 항상 보이는 메뉴 버튼 (사이트 플레이어가 화면 탭을 가로채도 열 수 있게)
+    fab = el('div', 'all:initial;position:fixed;right:14px;top:14px;z-index:2147483647;' +
+      'font:bold 14px sans-serif;color:#fff;background:rgba(0,0,0,0.5);border:1px solid rgba(255,255,255,0.4);' +
+      'border-radius:22px;padding:10px 16px;cursor:pointer;user-select:none;');
+    fab.textContent = '메뉴';
+    fab.addEventListener('click', function (e) { e.stopPropagation(); togglePanel(); });
+    document.documentElement.appendChild(fab);
+
+    panel = el('div', 'all:initial;position:fixed;left:0;right:0;bottom:0;z-index:2147483647;display:none;' +
+      'flex-direction:column;padding:8px 12px 12px;background:rgba(0,0,0,0.78);font:15px sans-serif;color:#fff;');
+    panel.addEventListener('click', function (e) { e.stopPropagation(); keepPanel(); });
+
+    var row1 = el('div', 'all:initial;display:flex;align-items:center;width:100%;');
+    playBtn = btn('일시정지', function () { if (video.paused) video.play(); else video.pause(); });
+    row1.appendChild(playBtn);
+    row1.appendChild(btn('-10초', function () { video.currentTime = Math.max(0, video.currentTime - 10); }));
+    seekBar = el('input', 'flex:1;margin:0 10px;height:28px;accent-color:#4da3ff;');
+    seekBar.type = 'range'; seekBar.min = '0'; seekBar.max = '1000'; seekBar.value = '0';
+    seekBar.addEventListener('input', function () {
+      seeking = true; keepPanel();
+      var d = video.duration;
+      if (isFinite(d)) timeLabel.textContent = fmt(seekBar.value / 1000 * d) + ' / ' + fmt(d);
     });
-    ui.appendChild(interpBtn);
-    qualityBtn = button('', function () {
+    seekBar.addEventListener('change', function () {
+      var d = video.duration;
+      if (isFinite(d)) video.currentTime = seekBar.value / 1000 * d;
+      seeking = false; keepPanel();
+    });
+    row1.appendChild(seekBar);
+    timeLabel = el('span', 'all:initial;font:14px monospace;color:#ddd;margin-right:6px;white-space:nowrap;');
+    row1.appendChild(timeLabel);
+    row1.appendChild(btn('+10초', function () { video.currentTime = video.currentTime + 10; }));
+    panel.appendChild(row1);
+
+    var row2 = el('div', 'all:initial;display:flex;align-items:center;flex-wrap:wrap;width:100%;');
+    interpBtn = btn('', function () { interpOn = !interpOn; dirty = true; });
+    row2.appendChild(interpBtn);
+    qualityBtn = btn('', function () {
       var modes = ['auto'].concat(ORDER);
       qualityMode = modes[(modes.indexOf(qualityMode) + 1) % modes.length];
       if (qualityMode === 'auto') autoLevel = 'balanced';
-      saveQuality();
-      updateQualityLabel();
+      setPref('quality', qualityMode);
     });
-    updateQualityLabel();
-    ui.appendChild(qualityBtn);
-    fitBtn = button(fillMode ? '화면: 채우기' : '화면: 맞춤', function () {
-      fillMode = !fillMode;
-      setPref('fill', fillMode ? '1' : '0');
-      fitBtn.textContent = fillMode ? '화면: 채우기' : '화면: 맞춤';
-      dirty = true;
-    });
-    ui.appendChild(fitBtn);
-    targetBtn = button('목표 ' + targetFps + 'fps', function () {
+    row2.appendChild(qualityBtn);
+    targetBtn = btn('', function () {
       targetFps = TARGETS[(TARGETS.indexOf(targetFps) + 1) % TARGETS.length];
       setPref('target', String(targetFps));
       applyRefresh();
-      targetBtn.textContent = '목표 ' + targetFps + 'fps';
     });
-    ui.appendChild(targetBtn);
-    osdBtn = button(osdOn ? '정보 ON' : '정보 OFF', function () {
-      osdOn = !osdOn;
-      setPref('osd', osdOn ? '1' : '0');
-      osdBtn.textContent = osdOn ? '정보 ON' : '정보 OFF';
-      updateOsd();
-    });
-    ui.appendChild(osdBtn);
-    ui.appendChild(button('나가기', function () { FB.stop(); }));
-    statsEl = document.createElement('span');
-    statsEl.style.cssText = 'all:initial;font:13px sans-serif;color:#ccc;margin-left:8px;';
-    ui.appendChild(statsEl);
-    document.documentElement.appendChild(ui);
-  }
+    row2.appendChild(targetBtn);
+    fitBtn = btn('', function () { fillMode = !fillMode; setPref('fill', fillMode ? '1' : '0'); dirty = true; });
+    row2.appendChild(fitBtn);
+    osdBtn = btn('', function () { osdOn = !osdOn; setPref('osd', osdOn ? '1' : '0'); updateOsd(); });
+    row2.appendChild(osdBtn);
+    row2.appendChild(btn('나가기', function () { FB.stop(); }));
+    panel.appendChild(row2);
+    document.documentElement.appendChild(panel);
 
-  /** 보간 상태를 화면 모서리에 항상 표시 */
-  function buildOsd() {
-    osdEl = document.createElement('div');
-    osdEl.style.cssText = 'all:initial;position:fixed;left:12px;top:12px;z-index:2147483647;pointer-events:none;' +
+    osdEl = el('div', 'all:initial;position:fixed;left:12px;top:12px;z-index:2147483647;pointer-events:none;' +
       'font:12px/1.5 monospace;color:#fff;background:rgba(0,0,0,0.55);padding:6px 10px;border-radius:6px;' +
-      'white-space:pre;display:none;';
+      'white-space:pre;display:none;');
     document.documentElement.appendChild(osdEl);
+
+    video.addEventListener('play', updateLabels);
+    video.addEventListener('pause', updateLabels);
+    updateLabels();
   }
 
-  function updateOsd() {
+  function updateLabels() {
+    if (!panel) return;
+    playBtn.textContent = video.paused ? '재생' : '일시정지';
+    interpBtn.textContent = interpOn ? '보간 ON' : '보간 OFF';
+    qualityBtn.textContent = qualityMode === 'auto'
+      ? '품질: 자동(' + PRESETS[autoLevel].name + ')' : '품질: ' + PRESETS[qualityMode].name;
+    targetBtn.textContent = '목표 ' + targetFps + 'fps';
+    fitBtn.textContent = fillMode ? '화면: 채우기' : '화면: 맞춤';
+    osdBtn.textContent = osdOn ? '정보 ON' : '정보 OFF';
+  }
+
+  function updateSeek() {
+    var d = video.duration;
+    if (!isFinite(d) || d <= 0) { timeLabel.textContent = fmt(video.currentTime); return; }
+    seekBar.value = String(Math.round(video.currentTime / d * 1000));
+    timeLabel.textContent = fmt(video.currentTime) + ' / ' + fmt(d);
+  }
+
+  function togglePanel() {
+    if (panel.style.display === 'flex') { panel.style.display = 'none'; return; }
+    updateLabels();
+    updateSeek();
+    panel.style.display = 'flex';
+    keepPanel();
+  }
+
+  function keepPanel() {
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(function () { if (panel && !seeking) panel.style.display = 'none'; }, 5000);
+  }
+
+  function updateOsd(hz) {
     if (!osdEl) return;
     if (!osdOn) { osdEl.style.display = 'none'; return; }
     var q = qualityMode === 'auto' ? '자동(' + PRESETS[autoLevel].name + ')' : PRESETS[qualityMode].name;
@@ -695,70 +809,37 @@
     osdEl.textContent =
       state + '\n' +
       '원본 ' + srcCount + 'fps -> 출력 ' + outCount + 'fps (보간 ' + interpCount + ')\n' +
-      '화면 ' + (minFrameMs < 1e8 ? Math.round(1000 / minFrameMs) : '-') + 'Hz | 목표 ' + targetFps + 'fps\n' +
-      '품질 ' + q + ' | 계산 ' + (flowN ? (flowMs / flowN).toFixed(1) : '-') + 'ms\n' +
-      '장면전환 건너뜀 ' + cutTotal + (capW ? ' | 영상 ' + capW + 'x' + capH : '');
+      '화면 갱신 ' + rafPerSec + '/' + Math.round(hz || 0) + 'Hz | 목표 ' + targetFps + 'fps\n' +
+      '품질 ' + q + ' | 지연 ' + Math.round(latency) + 'ms\n' +
+      '장면전환 ' + cutTotal + (capW ? ' | 영상 ' + capW + 'x' + capH : '') +
+      (slowHint ? '\n화면 갱신이 밀려요. 품질을 낮춰 보세요.' : '');
     osdEl.style.display = 'block';
-  }
-
-  function applyRefresh() { try { if (bridge()) bridge().setRefresh(targetFps); } catch (e) {} }
-
-  function updatePlay() { if (playBtn) playBtn.textContent = video.paused ? '재생' : '일시정지'; }
-
-  function showUi() {
-    if (!ui) return;
-    updatePlay();
-    ui.style.display = 'flex';
-    clearTimeout(hideTimer);
-    hideTimer = setTimeout(function () { if (ui) ui.style.display = 'none'; }, 3500);
-  }
-
-  // ---------------------------------------------------------------- 영상 찾기
-
-  function collectVideos(root, out) {
-    var vs = root.querySelectorAll('video'), i;
-    for (i = 0; i < vs.length; i++) out.push(vs[i]);
-    var all = root.querySelectorAll('*');
-    for (i = 0; i < all.length; i++) if (all[i].shadowRoot) collectVideos(all[i].shadowRoot, out);
-    return out;
-  }
-
-  function findVideo() {
-    var vs = collectVideos(document, []), best = null, bestScore = -1;
-    for (var i = 0; i < vs.length; i++) {
-      var v = vs[i], r = v.getBoundingClientRect();
-      var score = r.width * r.height + (v.paused ? 0 : 1e9) + (v.readyState >= 2 ? 1e8 : 0);
-      if (score > bestScore) { bestScore = score; best = v; }
-    }
-    return best;
   }
 
   // ---------------------------------------------------------------- 캔버스 배치 / 자막
 
-  /** 영상을 감싸는 플레이어 상자(자막, 조작 버튼이 들어 있는 곳)를 찾는다. */
+  var container = null, containerCss = '', videoCss = '';
+
   function findContainer(v) {
-    var vr = v.getBoundingClientRect(), el = v, best = null;
-    for (var k = 0; k < 6 && el.parentElement; k++) {
-      var p = el.parentElement;
+    var vr = v.getBoundingClientRect(), e = v, best = null;
+    for (var k = 0; k < 6 && e.parentElement; k++) {
+      var p = e.parentElement;
       if (p === document.body || p === document.documentElement) break;
       var r = p.getBoundingClientRect();
       if (r.width >= vr.width - 4 && r.width <= vr.width * 1.15 + 4 &&
           r.height >= vr.height - 4 && r.height <= vr.height * 1.4 + 4) best = p;
-      el = p;
+      e = p;
     }
     return best;
   }
 
-  /**
-   * 가능하면 플레이어 상자를 화면 전체로 키우고 캔버스를 영상 바로 위에 얹는다.
-   * 그러면 사이트가 띄우는 자막이 캔버스 위에 그대로 보인다.
-   * 안 되면 페이지 전체를 덮는 방식으로 대신한다.
-   */
+  /** 플레이어 상자를 화면 전체로 키우고 캔버스를 영상 바로 위에 얹어, 사이트 자막이 그 위에 보이게 한다. */
   function placeCanvas() {
-    backdrop = document.createElement('div');
-    backdrop.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
-      'z-index:2147483645;background:#000;display:block;';
+    backdrop = el('div', 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
+      'z-index:2147483645;background:#000;display:block;');
     document.documentElement.appendChild(backdrop);
+    var CANVAS_CSS = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
+      'background:#000;touch-action:manipulation;display:block;';
     container = findContainer(video);
     if (container) {
       containerCss = container.style.cssText;
@@ -766,21 +847,17 @@
       container.style.cssText += ';position:fixed !important;left:0 !important;top:0 !important;' +
         'width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;' +
         'z-index:2147483646 !important;margin:0 !important;transform:none !important;background:#000 !important;';
-      // 원본 영상이 보간 화면보다 위에 그려지는 사이트가 있어, 원본은 거의 투명하게 만든다.
-      // (완전히 0이면 브라우저가 화면에 안 보이는 영상으로 보고 프레임 갱신을 멈출 수 있어 0.01)
+      // 원본 영상이 캔버스보다 위에 그려지는 사이트가 있어 거의 투명하게(0이면 갱신이 멈출 수 있음)
       video.style.cssText += ';width:100% !important;height:100% !important;object-fit:contain !important;' +
         'opacity:0.01 !important;';
-      canvas.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
-        'background:#000;touch-action:manipulation;display:block;';
+      canvas.style.cssText = CANVAS_CSS;
       video.insertAdjacentElement('afterend', canvas);
       var r = container.getBoundingClientRect();
-      if (r.width >= window.innerWidth * 0.9 && r.height >= window.innerHeight * 0.9) return;
-      // 상위 요소 구조 때문에 화면 전체로 못 키우면 되돌린다
+      if (r.width >= window.innerWidth * 0.9 && r.height >= window.innerHeight * 0.5) return;
       if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
       restoreContainer();
     }
-    canvas.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
-      'z-index:2147483646;background:#000;touch-action:manipulation;display:block;';
+    canvas.style.cssText = CANVAS_CSS + 'z-index:2147483646;';
     document.documentElement.appendChild(canvas);
   }
 
@@ -792,12 +869,10 @@
     }
   }
 
-  /** 영상에 들어 있는 자막 트랙(track)은 캔버스에 가려지므로 직접 그린다. */
   function buildSubtitles() {
-    subEl = document.createElement('div');
-    subEl.style.cssText = 'all:initial;position:fixed;left:5%;right:5%;bottom:7%;z-index:2147483647;' +
+    subEl = el('div', 'all:initial;position:fixed;left:5%;right:5%;bottom:7%;z-index:2147483647;' +
       'text-align:center;pointer-events:none;font:bold 22px sans-serif;color:#fff;white-space:pre-line;' +
-      'text-shadow:0 0 4px #000,0 0 4px #000,0 0 2px #000;display:none;';
+      'text-shadow:0 0 4px #000,0 0 4px #000,0 0 2px #000;display:none;');
     document.documentElement.appendChild(subEl);
     subTimer = setInterval(updateSubtitles, 200);
   }
@@ -820,9 +895,27 @@
     subEl.style.display = text ? 'block' : 'none';
   }
 
+  // ---------------------------------------------------------------- 영상 찾기
+
+  function collectVideos(root, out) {
+    var vs = root.querySelectorAll('video'), i;
+    for (i = 0; i < vs.length; i++) out.push(vs[i]);
+    var all = root.querySelectorAll('*');
+    for (i = 0; i < all.length; i++) if (all[i].shadowRoot) collectVideos(all[i].shadowRoot, out);
+    return out;
+  }
+
+  function findVideo() {
+    var vs = collectVideos(document, []), best = null, bestScore = -1;
+    for (var i = 0; i < vs.length; i++) {
+      var v = vs[i], r = v.getBoundingClientRect();
+      var score = r.width * r.height + (v.paused ? 0 : 1e9) + (v.readyState >= 2 ? 1e8 : 0);
+      if (score > bestScore) { bestScore = score; best = v; }
+    }
+    return best;
+  }
+
   // ---------------------------------------------------------------- 프레임(iframe) 간 연동
-  // 영상이 iframe 안에 있으면: 위에서 아래로 'start'를 전달하고,
-  // 영상을 찾은 프레임은 위로 'expand'를 보내 자기 iframe을 화면 전체로 펼치게 한다.
 
   var isTop = (window.top === window);
   var expanded = null, expandedCss = '', childActive = false, notFoundTimer = 0;
@@ -832,21 +925,16 @@
     for (var i = 0; i < f.length; i++) list.push(f[i]);
     return list;
   }
-
   function broadcast(msg) {
     var f = iframes();
-    for (var i = 0; i < f.length; i++) {
-      try { f[i].contentWindow.postMessage(msg, '*'); } catch (e) {}
-    }
+    for (var i = 0; i < f.length; i++) { try { f[i].contentWindow.postMessage(msg, '*'); } catch (e) {} }
     return f.length;
   }
-
   function frameOf(source) {
     var f = iframes();
     for (var i = 0; i < f.length; i++) if (f[i].contentWindow === source) return f[i];
     return null;
   }
-
   function collapse() {
     if (expanded) { expanded.style.cssText = expandedCss; expanded = null; }
     childActive = false;
@@ -860,12 +948,12 @@
     } else if (d.__fb === 'stop') {
       FB.stop();
     } else if (d.__fb === 'expand') {
-      var el = frameOf(e.source);
-      if (el && expanded !== el) {
+      var f = frameOf(e.source);
+      if (f && expanded !== f) {
         collapse();
-        expanded = el;
-        expandedCss = el.style.cssText;
-        el.style.cssText = 'position:fixed !important;left:0 !important;top:0 !important;' +
+        expanded = f;
+        expandedCss = f.style.cssText;
+        f.style.cssText = 'position:fixed !important;left:0 !important;top:0 !important;' +
           'width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;' +
           'z-index:2147483647 !important;border:0 !important;margin:0 !important;transform:none !important;';
       }
@@ -879,6 +967,8 @@
   });
 
   // ---------------------------------------------------------------- 시작 / 종료
+
+  function onSeeked() { if (gl) resetTimeline(); }
 
   FB.start = function (fromParent) {
     if (running || childActive) return;
@@ -896,13 +986,9 @@
     if (!isTop) window.parent.postMessage({ __fb: 'expand' }, '*');
     if (document.fullscreenElement && document.exitFullscreen) { try { document.exitFullscreen(); } catch (e) {} }
 
-    loadQuality();
-    autoLevel = 'balanced';
-
+    loadPrefs();
     canvas = document.createElement('canvas');
-    canvas.addEventListener('click', function () {
-      if (ui && ui.style.display === 'flex') ui.style.display = 'none'; else showUi();
-    });
+    canvas.addEventListener('click', function () { if (panel) togglePanel(); });
     placeCanvas();
     try {
       initGl();
@@ -911,28 +997,23 @@
       FB.stop();
       return;
     }
-    osdOn = getPref('osd') !== '0';
-    fillMode = getPref('fill') === '1';
-    targetFps = parseInt(getPref('target'), 10) || 120;
-    if (TARGETS.indexOf(targetFps) < 0) targetFps = 120;
-    applyRefresh();
-    cutTotal = 0;
     buildUi();
     buildSubtitles();
-    buildOsd();
-    updateOsd();
     resize();
     window.addEventListener('resize', resize);
+    video.addEventListener('seeked', onSeeked);
 
     running = true;
-    cur = next = -1; dirty = true; blackCount = 0; lastVfc = 0; lastTime = -1;
-    lastRaf = 0; minFrameMs = 1e9; perfT0 = 0; rafCount = 0; lateCount = 0;
+    dirty = true; blackCount = 0; lastVfc = 0; lastTime = -1; cutTotal = 0;
+    latency = 110; recentDur = []; minFrameMs = 1e9; lastRaf = 0; slowSecs = 0; statT0 = performance.now();
     setMode(true);
+    applyRefresh();
     if (video.paused) { try { video.play(); } catch (e) {} }
     if (video.requestVideoFrameCallback) vfc = video.requestVideoFrameCallback(onVideoFrame);
     ingest(video.currentTime, performance.now());
     raf = requestAnimationFrame(loop);
-    showUi();
+    updateOsd(0);
+    togglePanel();
   };
 
   FB.stop = function () {
@@ -943,22 +1024,25 @@
     running = false;
     cancelAnimationFrame(raf);
     if (video && vfc && video.cancelVideoFrameCallback) { try { video.cancelVideoFrameCallback(vfc); } catch (e) {} }
+    if (video) {
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('play', updateLabels);
+      video.removeEventListener('pause', updateLabels);
+    }
     window.removeEventListener('resize', resize);
     clearTimeout(hideTimer);
     clearInterval(subTimer);
-    if (backdrop && backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
-    if (osdEl && osdEl.parentNode) osdEl.parentNode.removeChild(osdEl);
-    backdrop = null; osdEl = null;
-    if (subEl && subEl.parentNode) subEl.parentNode.removeChild(subEl);
-    subEl = null;
-    restoreContainer();
     if (gl) {
       var ext = gl.getExtension('WEBGL_lose_context');
       if (ext) ext.loseContext();
     }
-    if (canvas && canvas.parentNode) canvas.parentNode.removeChild(canvas);
-    if (ui && ui.parentNode) ui.parentNode.removeChild(ui);
-    gl = null; canvas = null; ui = null; statsEl = null; qualityBtn = null; fitBtn = null; osdBtn = null; capW = capH = 0;
+    [canvas, fab, panel, osdEl, subEl, backdrop].forEach(function (e) {
+      if (e && e.parentNode) e.parentNode.removeChild(e);
+    });
+    restoreContainer();
+    gl = null; canvas = null; fab = null; panel = null; osdEl = null; subEl = null; backdrop = null;
+    timeLabel = null; seekBar = null;
+    slots = []; sets = []; pending = []; pairs = []; lastDistinct = -1; capW = capH = 0;
     setMode(false);
   };
 
