@@ -766,7 +766,10 @@
       container.style.cssText += ';position:fixed !important;left:0 !important;top:0 !important;' +
         'width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;' +
         'z-index:2147483646 !important;margin:0 !important;transform:none !important;background:#000 !important;';
-      video.style.cssText += ';width:100% !important;height:100% !important;object-fit:contain !important;';
+      // 원본 영상이 보간 화면보다 위에 그려지는 사이트가 있어, 원본은 거의 투명하게 만든다.
+      // (완전히 0이면 브라우저가 화면에 안 보이는 영상으로 보고 프레임 갱신을 멈출 수 있어 0.01)
+      video.style.cssText += ';width:100% !important;height:100% !important;object-fit:contain !important;' +
+        'opacity:0.01 !important;';
       canvas.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
         'background:#000;touch-action:manipulation;display:block;';
       video.insertAdjacentElement('afterend', canvas);
