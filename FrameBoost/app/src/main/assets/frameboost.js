@@ -1,39 +1,70 @@
 /*
- * FrameBoost 웹 보간 스크립트
- * 페이지의 <video>에서 새 프레임을 받아(WebGL2) 움직임을 계산하고,
+ * FrameBoost 웹 보간 스크립트 (애니메이션 특화)
+ *
+ * 페이지의 <video>에서 새 그림을 받아(WebGL2) 움직임을 계산하고,
  * 화면 전체를 덮는 캔버스에 디스플레이 주사율로 중간 프레임을 그린다.
  * 영상 원본은 그대로 재생(소리 포함)되고, 화면만 캔버스로 대체된다.
+ *
+ * 애니 특화 처리
+ *  1) 타이밍: 영상에 기록된 프레임 시각(mediaTime)으로 구간 길이를 정해 2·3프레임 유지 리듬을 정확히 따른다.
+ *  2) 카메라 패닝: CPU에서 화면 전체 이동량을 먼저 구해 움직임 탐색의 출발점으로 쓰고, 배경 떨림을 잡는다.
+ *  3) 선화 보호: 윤곽선 부근에서 두 그림이 어긋나면 섞지 않고 한쪽 그림을 써서 겹선을 막는다.
+ *  4) 고정 영역 보호: 두 그림에서 같은 자리의 색이 같으면(자막, 로고, 테두리) 일그러뜨리지 않는다.
+ *  5) 연출 감지: 장면 전환, 화면 번쩍임은 보간하지 않는다.
+ *  6) 품질 설정: 자동/고품질/균형/절전. 자동은 버벅이면 한 단계씩 낮춘다.
  */
 (function () {
   'use strict';
   if (window.__FB) return;
   var FB = window.__FB = {};
 
-  var MAX_INTERVAL = 150;   // ms. 이보다 길게 멈췄다 바뀌면(일시정지, 탐색) 바로 전환
-  var DUP = 0.8;            // 썸네일 평균 차이(0~255) 이하면 같은 그림
-  var THUMB_LEVEL = 3;
-  var BLACK_FRAMES = 30;
-  var SCENE_CUT = 30;       // 썸네일 평균 차이가 이보다 크면 장면 전환으로 보고 보간하지 않음
+  // ---------------------------------------------------------------- 설정값
 
-  var running = false, interpOn = true;
-  var video = null, canvas = null, ui = null, statsEl = null, interpBtn = null, playBtn = null;
-  var gl = null, P = {}, raf = 0, vfc = 0, hideTimer = 0;
-  var capW = 0, capH = 0, lumaW, lumaH, thumbW, thumbH;
-  var frameTex = [], lumaTex = [], thumbs = [], lumaFbo;
+  var MAX_INTERVAL = 260;   // ms. 그림 간격이 이보다 길면(일시정지, 탐색, 긴 정지 컷) 보간 없이 전환
+  var DUP = 0.8;            // 썸네일 평균 차이(0~255) 이하면 같은 그림(유지 프레임)
+  var THUMB_LEVEL = 3;      // 썸네일 = 밝기 텍스처의 3단계 밉
+  var BLACK_FRAMES = 30;
+  var SCENE_CUT = 28;       // 화면 이동을 보정한 뒤에도 평균 차이가 이보다 크면 장면 전환
+  var FLASH = 18;           // 평균 밝기가 이만큼 바뀌면 번쩍임 연출
+  var GLOBAL_SEARCH = 10;   // 썸네일 기준 화면 이동 탐색 반경(픽셀)
+
+  var PRESETS = {
+    high:     { name: '고품질', div: 3 },
+    balanced: { name: '균형', div: 4 },
+    saver:    { name: '절전', div: 6 }
+  };
+  var ORDER = ['high', 'balanced', 'saver'];
   var LEVELS = [ // 거친 단계부터: 밉 단계, 탐색 반경, 패치 반경, 패치 간격
     { lod: 3, radius: 6, prad: 1, psz: 1.0 },
     { lod: 2, radius: 2, prad: 1, psz: 1.0 },
     { lod: 1, radius: 2, prad: 1, psz: 1.5 },
     { lod: 0, radius: 1, prad: 1, psz: 1.5 }
   ];
+
+  // ---------------------------------------------------------------- 상태
+
+  var running = false, interpOn = true;
+  var video = null, canvas = null, ui = null, statsEl = null, interpBtn = null, playBtn = null, qualityBtn = null;
+  var gl = null, P = {}, raf = 0, vfc = 0, hideTimer = 0;
+  var qualityMode = 'auto', autoLevel = 'balanced';
+  var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH;
+  var frameTex = [], lumaTex = [], thumbs = [], thumbMean = [], lumaFbo, thumbBuf;
   var lvTex = [], lvFbo = [], lvW = [], lvH = [];
-  var flowABTex, flowABFbo, flowBATex, flowBAFbo, thumbBuf, sceneCut = false;
-  var cur = -1, next = -1, lastArrival = 0, segStart = 0, segDur = 0, dirty = true, wasSeg = false;
+  var flowABTex, flowABFbo, flowBATex, flowBAFbo;
+  var cur = -1, next = -1, lastMedia = 0, segStart = 0, segDur = 0, dirty = true, wasSeg = false;
+  var gShift = [0, 0];      // 이번 구간의 화면 전체 이동량(uv 단위, A->B)
   var srcCount = 0, outCount = 0, statT0 = 0, blackCount = 0, lastVfc = 0, lastTime = -1;
+  var lastRaf = 0, minFrameMs = 1e9, lateCount = 0, rafCount = 0, perfT0 = 0;
 
   function bridge() { return window.FBAndroid; }
   function toast(m) { try { if (bridge()) bridge().toast(m); } catch (e) {} }
   function setMode(on) { try { if (bridge()) bridge().onMode(on); } catch (e) {} }
+  function loadQuality() {
+    try { if (bridge()) { var q = bridge().getPref('quality'); if (q) qualityMode = q; } } catch (e) {}
+    if (qualityMode !== 'auto' && !PRESETS[qualityMode]) qualityMode = 'auto';
+  }
+  function saveQuality() { try { if (bridge()) bridge().setPref('quality', qualityMode); } catch (e) {} }
+  function activePreset() { return qualityMode === 'auto' ? autoLevel : qualityMode; }
 
   // ---------------------------------------------------------------- 셰이더
 
@@ -45,24 +76,26 @@
     '  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n' +
     '}\n';
 
+  // 원본 -> 축소 밝기 (div x div 영역 평균)
   var FS_LUMA = '#version 300 es\n' +
     'precision mediump float;\n' +
-    'uniform sampler2D tex; uniform vec2 texel;\n' +
+    'uniform sampler2D tex; uniform vec2 texel; uniform float span;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
-    '  vec3 c = texture(tex, uv + texel * vec2(-1.0, -1.0)).rgb\n' +
-    '         + texture(tex, uv + texel * vec2( 1.0, -1.0)).rgb\n' +
-    '         + texture(tex, uv + texel * vec2(-1.0,  1.0)).rgb\n' +
-    '         + texture(tex, uv + texel * vec2( 1.0,  1.0)).rgb;\n' +
-    '  o = vec4(dot(c * 0.25, vec3(0.299, 0.587, 0.114)), 0.0, 0.0, 1.0);\n' +
+    '  vec3 c = vec3(0.0);\n' +
+    '  for (int j = 0; j < 3; j++) for (int i = 0; i < 3; i++) {\n' +
+    '    vec2 off = (vec2(float(i), float(j)) - 1.0) * texel * span;\n' +
+    '    c += texture(tex, uv + off).rgb;\n' +
+    '  }\n' +
+    '  o = vec4(dot(c / 9.0, vec3(0.299, 0.587, 0.114)), 0.0, 0.0, 1.0);\n' +
     '}\n';
 
-  // 블록 매칭 + 서브픽셀 보정. A의 각 지점이 B에서 어디로 갔는지(uv 단위)와 매칭 오차.
+  // 블록 매칭 + 서브픽셀 보정. 0 근처와 화면 전체 이동량 근처를 모두 탐색한다.
   var FS_FLOW = '#version 300 es\n' +
     'precision highp float;\n' +
     'uniform sampler2D A; uniform sampler2D B; uniform sampler2D prevFlow;\n' +
     'uniform float lod; uniform vec2 texel; uniform int radius; uniform int prad; uniform float psz;\n' +
-    'uniform int usePrev; uniform float lambda;\n' +
+    'uniform int usePrev; uniform float lambda; uniform vec2 gbase;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'float cost(vec2 d){\n' +
     '  float s = 0.0;\n' +
@@ -73,13 +106,23 @@
     '  float n = float(2 * prad + 1);\n' +
     '  return s / (n * n);\n' +
     '}\n' +
-    'void main(){\n' +
-    '  vec2 base = usePrev == 1 ? textureLod(prevFlow, uv, 0.0).rg : vec2(0.0);\n' +
-    '  float best = 1e9; vec2 bd = base;\n' +
+    'float penalty(vec2 d){\n' +
+    '  return lambda * min(length(d / texel), length((d - gbase) / texel));\n' +
+    '}\n' +
+    'void search(vec2 center, inout float best, inout vec2 bd){\n' +
     '  for (int y = -radius; y <= radius; y++) for (int x = -radius; x <= radius; x++) {\n' +
-    '    vec2 d = base + vec2(float(x), float(y)) * texel;\n' +
-    '    float c = cost(d) + lambda * length(d / texel);\n' +
+    '    vec2 d = center + vec2(float(x), float(y)) * texel;\n' +
+    '    float c = cost(d) + penalty(d);\n' +
     '    if (c < best) { best = c; bd = d; }\n' +
+    '  }\n' +
+    '}\n' +
+    'void main(){\n' +
+    '  float best = 1e9; vec2 bd = vec2(0.0);\n' +
+    '  if (usePrev == 1) {\n' +
+    '    search(textureLod(prevFlow, uv, 0.0).rg, best, bd);\n' +
+    '  } else {\n' +
+    '    search(vec2(0.0), best, bd);\n' +
+    '    if (length(gbase / texel) > 1.5) search(gbase, best, bd);\n' +
     '  }\n' +
     '  float c0 = cost(bd);\n' +
     '  float cxm = cost(bd - vec2(texel.x, 0.0)), cxp = cost(bd + vec2(texel.x, 0.0));\n' +
@@ -91,10 +134,11 @@
     '  o = vec4(bd + vec2(dx, dy) * texel, c0, 1.0);\n' +
     '}\n';
 
-  // 그림 경계를 넘지 않는 가중 평균(매칭이 확실한 곳, 같은 색 영역 위주)
+  // 그림 경계를 넘지 않는 가중 평균. 화면 전체 이동과 거의 같으면 정확히 맞춰 배경 떨림 제거.
   var FS_SMOOTH = '#version 300 es\n' +
     'precision highp float;\n' +
     'uniform sampler2D src; uniform sampler2D guide; uniform vec2 texel;\n' +
+    'uniform vec2 gflow; uniform vec2 cap;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
     '  float gc = textureLod(guide, uv, 0.0).r;\n' +
@@ -106,16 +150,27 @@
     '    float w = 1.0 / (1.0 + f.b * 150.0) * exp(-float(i * i + j * j) * 0.15) * exp(-abs(g - gc) * 25.0);\n' +
     '    acc += f.rg * w; ws += w;\n' +
     '  }\n' +
-    '  o = vec4(acc / max(ws, 1e-6), 0.0, 1.0);\n' +
+    '  vec2 r = acc / max(ws, 1e-6);\n' +
+    '  float near = length((r - gflow) * cap);\n' +
+    '  r = mix(gflow, r, smoothstep(0.5, 1.5, near));\n' +
+    '  o = vec4(r, 0.0, 1.0);\n' +
     '}\n';
 
-  // 양방향 흐름으로 t 시점 위치를 역추적하고, 앞뒤 흐름이 서로 맞지 않는 쪽(가려짐)은 덜 쓴다.
+  // 중간 프레임 합성
   var FS_INTERP = '#version 300 es\n' +
     'precision highp float;\n' +
     'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D fab; uniform sampler2D fba;\n' +
-    'uniform float t; uniform vec2 px;\n' +
+    'uniform float t; uniform vec2 px; uniform vec2 tx;\n' +
     'in vec2 uv; out vec4 o;\n' +
+    'float lum(vec3 c){ return dot(c, vec3(0.299, 0.587, 0.114)); }\n' +
+    'float edge(sampler2D s, vec2 p){\n' +
+    '  float l = lum(texture(s, p - vec2(tx.x, 0.0)).rgb), r = lum(texture(s, p + vec2(tx.x, 0.0)).rgb);\n' +
+    '  float d = lum(texture(s, p - vec2(0.0, tx.y)).rgb), u = lum(texture(s, p + vec2(0.0, tx.y)).rgb);\n' +
+    '  return abs(r - l) + abs(u - d);\n' +
+    '}\n' +
+    'float maxc(vec3 v){ return max(v.r, max(v.g, v.b)); }\n' +
     'void main(){\n' +
+    // 양방향 흐름으로 t 시점 위치를 역추적
     '  vec2 f = texture(fab, uv).rg;\n' +
     '  f = texture(fab, uv - t * f).rg;\n' +
     '  f = texture(fab, uv - t * f).rg;\n' +
@@ -124,15 +179,30 @@
     '  g = texture(fba, uv - (1.0 - t) * g).rg;\n' +
     '  g = texture(fba, uv - (1.0 - t) * g).rg;\n' +
     '  vec2 pB = uv - (1.0 - t) * g;\n' +
-    '  vec4 a = texture(FA, pA);\n' +
-    '  vec4 b = texture(FB, pB);\n' +
+    '  vec3 a = texture(FA, pA).rgb;\n' +
+    '  vec3 b = texture(FB, pB).rgb;\n' +
+    // 앞뒤 흐름이 서로 안 맞는 쪽(가려짐)은 덜 쓴다
     '  vec2 fa = texture(fab, pA).rg;\n' +
     '  float eA = length((fa + texture(fba, pA + fa).rg) * px);\n' +
     '  vec2 gb = texture(fba, pB).rg;\n' +
     '  float eB = length((gb + texture(fab, pB + gb).rg) * px);\n' +
     '  float wA = (1.0 - t) * exp(-eA * eA * 0.02) + 1e-4;\n' +
     '  float wB = t * exp(-eB * eB * 0.02) + 1e-4;\n' +
-    '  o = vec4((a.rgb * wA + b.rgb * wB) / (wA + wB), 1.0);\n' +
+    '  vec3 col = (a * wA + b * wB) / (wA + wB);\n' +
+    // 선화 보호: 윤곽선 부근에서 두 그림이 어긋나면 섞지 않고 더 믿을 만한 쪽을 쓴다
+    '  float line = smoothstep(0.12, 0.30, max(edge(FA, pA), edge(FB, pB)));\n' +
+    '  float mismatch = smoothstep(0.08, 0.25, maxc(abs(a - b)));\n' +
+    '  col = mix(col, wA >= wB ? a : b, line * mismatch);\n' +
+    // 고정 영역 보호: 같은 자리 색이 두 그림에서 같으면 그대로 둔다(자막, 로고, 테두리)
+    '  vec3 sa = texture(FA, uv).rgb, sb = texture(FB, uv).rgb;\n' +
+    '  float sd = maxc(abs(sa - sb));\n' +
+    '  sd = max(sd, maxc(abs(texture(FA, uv + vec2(tx.x * 1.5, 0.0)).rgb - texture(FB, uv + vec2(tx.x * 1.5, 0.0)).rgb)));\n' +
+    '  sd = max(sd, maxc(abs(texture(FA, uv - vec2(tx.x * 1.5, 0.0)).rgb - texture(FB, uv - vec2(tx.x * 1.5, 0.0)).rgb)));\n' +
+    '  sd = max(sd, maxc(abs(texture(FA, uv + vec2(0.0, tx.y * 1.5)).rgb - texture(FB, uv + vec2(0.0, tx.y * 1.5)).rgb)));\n' +
+    '  sd = max(sd, maxc(abs(texture(FA, uv - vec2(0.0, tx.y * 1.5)).rgb - texture(FB, uv - vec2(0.0, tx.y * 1.5)).rgb)));\n' +
+    '  float stat = 1.0 - smoothstep(0.015, 0.045, sd);\n' +
+    '  col = mix(col, mix(sa, sb, t), stat);\n' +
+    '  o = vec4(col, 1.0);\n' +
     '}\n';
 
   var FS_BLIT = '#version 300 es\n' +
@@ -195,24 +265,32 @@
     capW = capH = 0;
   }
 
-  function alloc(w, h) {
+  function freeTextures() {
+    if (!capW) return;
     var i;
-    if (capW) {
-      for (i = 0; i < 3; i++) { gl.deleteTexture(frameTex[i]); gl.deleteTexture(lumaTex[i]); }
-      for (i = 0; i < LEVELS.length; i++) { gl.deleteTexture(lvTex[i]); gl.deleteFramebuffer(lvFbo[i]); }
-      gl.deleteTexture(flowABTex); gl.deleteTexture(flowBATex);
-      gl.deleteFramebuffer(lumaFbo); gl.deleteFramebuffer(flowABFbo); gl.deleteFramebuffer(flowBAFbo);
-    }
+    for (i = 0; i < 3; i++) { gl.deleteTexture(frameTex[i]); gl.deleteTexture(lumaTex[i]); }
+    for (i = 0; i < LEVELS.length; i++) { gl.deleteTexture(lvTex[i]); gl.deleteFramebuffer(lvFbo[i]); }
+    gl.deleteTexture(flowABTex); gl.deleteTexture(flowBATex);
+    gl.deleteFramebuffer(lumaFbo); gl.deleteFramebuffer(flowABFbo); gl.deleteFramebuffer(flowBAFbo);
+    capW = capH = 0;
+  }
+
+  function alloc(w, h) {
+    freeTextures();
     capW = w; capH = h;
-    lumaW = Math.max(1, Math.floor(capW / 4));
-    lumaH = Math.max(1, Math.floor(capH / 4));
+    procDiv = PRESETS[activePreset()].div;
+    lumaW = Math.max(8, Math.floor(capW / procDiv));
+    lumaH = Math.max(8, Math.floor(capH / procDiv));
     var levels = 1 + Math.floor(Math.log(Math.max(lumaW, lumaH)) / Math.LN2);
-    thumbW = Math.max(1, lumaW >> THUMB_LEVEL); thumbH = Math.max(1, lumaH >> THUMB_LEVEL);
+    thumbW = Math.max(1, lumaW >> THUMB_LEVEL);
+    thumbH = Math.max(1, lumaH >> THUMB_LEVEL);
     thumbBuf = new Uint8Array(thumbW * thumbH * 4);
+    var i;
     for (i = 0; i < 3; i++) {
       frameTex[i] = newTex(1, gl.RGBA8, capW, capH, gl.LINEAR);
       lumaTex[i] = newTex(levels, gl.R8, lumaW, lumaH, gl.LINEAR_MIPMAP_NEAREST);
       thumbs[i] = new Uint8Array(thumbW * thumbH);
+      thumbMean[i] = 0;
     }
     lumaFbo = newFbo(lumaTex[0]);
     for (i = 0; i < LEVELS.length; i++) {
@@ -228,6 +306,37 @@
     cur = -1; next = -1; dirty = true;
   }
 
+  // ---------------------------------------------------------------- 화면 전체 이동량(카메라 패닝) - CPU
+
+  /** 썸네일 a를 (dx,dy)만큼 옮겼을 때 b와의 평균 차이. 겹치는 영역만 비교. */
+  function shiftCost(a, b, dx, dy) {
+    var w = thumbW, h = thumbH, s = 0, n = 0;
+    var x0 = Math.max(0, -dx), x1 = Math.min(w, w - dx), y0 = Math.max(0, -dy), y1 = Math.min(h, h - dy);
+    for (var y = y0; y < y1; y++) {
+      var ra = y * w, rb = (y + dy) * w + dx;
+      for (var x = x0; x < x1; x++) { s += Math.abs(a[ra + x] - b[rb + x]); n++; }
+    }
+    return n > (w * h) / 4 ? s / n : 1e9;
+  }
+
+  /** 반환: [이동량x(썸네일 px), 이동량y, 보정 후 평균 차이] */
+  function globalMotion(a, b) {
+    var R = Math.min(GLOBAL_SEARCH, Math.floor(Math.min(thumbW, thumbH) / 3));
+    var best = 1e9, bx = 0, by = 0, x, y;
+    for (y = -R; y <= R; y++) for (x = -R; x <= R; x++) {
+      var c = shiftCost(a, b, x, y) + 0.03 * Math.sqrt(x * x + y * y);
+      if (c < best) { best = c; bx = x; by = y; }
+    }
+    var c0 = shiftCost(a, b, bx, by);
+    var fx = bx, fy = by;
+    var cxm = shiftCost(a, b, bx - 1, by), cxp = shiftCost(a, b, bx + 1, by);
+    var cym = shiftCost(a, b, bx, by - 1), cyp = shiftCost(a, b, bx, by + 1);
+    var dnx = cxm - 2 * c0 + cxp, dny = cym - 2 * c0 + cyp;
+    if (dnx > 1e-6 && cxm < 1e8 && cxp < 1e8) fx += Math.max(-0.5, Math.min(0.5, 0.5 * (cxm - cxp) / dnx));
+    if (dny > 1e-6 && cym < 1e8 && cyp < 1e8) fy += Math.max(-0.5, Math.min(0.5, 0.5 * (cym - cyp) / dny));
+    return [fx, fy, c0];
+  }
+
   // ---------------------------------------------------------------- 프레임 입력
 
   function writeSlot() {
@@ -235,10 +344,10 @@
     return 0;
   }
 
-  function ingest() {
+  function ingest(mediaTime, dispTime) {
     var w = video.videoWidth, h = video.videoHeight;
     if (!w || !h) return;
-    if (w !== capW || h !== capH) alloc(w, h);
+    if (w !== capW || h !== capH || procDiv !== PRESETS[activePreset()].div) alloc(w, h);
     var s = writeSlot();
 
     bind(0, frameTex[s]);
@@ -258,6 +367,7 @@
     bind(0, frameTex[s]);
     gl.uniform1i(U(P.luma, 'tex'), 0);
     gl.uniform2f(U(P.luma, 'texel'), 1 / capW, 1 / capH);
+    gl.uniform1f(U(P.luma, 'span'), procDiv / 3);
     draw();
     bind(0, lumaTex[s]);
     gl.generateMipmap(gl.TEXTURE_2D);
@@ -266,6 +376,7 @@
     gl.readPixels(0, 0, thumbW, thumbH, gl.RGBA, gl.UNSIGNED_BYTE, thumbBuf);
     var n = thumbW * thumbH, th = thumbs[s], sum = 0, i;
     for (i = 0; i < n; i++) { th[i] = thumbBuf[i * 4]; sum += th[i]; }
+    thumbMean[s] = sum / n;
 
     if (sum < n * 3 && !video.paused) {
       if (++blackCount === BLACK_FRAMES) toast('영상이 검게 읽혀요. DRM으로 보호된 영상이면 보간할 수 없어요.');
@@ -273,44 +384,51 @@
       blackCount = 0;
     }
 
-    var ref = next >= 0 ? next : cur, distinct = true;
+    var ref = next >= 0 ? next : cur;
     if (ref >= 0) {
       var r = thumbs[ref], d = 0;
       for (i = 0; i < n; i++) d += Math.abs(th[i] - r[i]);
-      distinct = d > DUP * n;
-      sceneCut = d > SCENE_CUT * n;
-    } else {
-      sceneCut = false;
+      if (d <= DUP * n) return; // 같은 그림 유지 프레임
     }
-    if (distinct) onDistinct(s);
+    onDistinct(s, mediaTime, dispTime);
   }
 
-  function onDistinct(s) {
-    var now = performance.now();
+  function onDistinct(s, mediaTime, dispTime) {
     srcCount++;
     dirty = true;
-    if (cur < 0) { cur = s; lastArrival = now; return; }
+    if (cur < 0) { cur = s; lastMedia = mediaTime; return; }
     if (next >= 0) cur = next;
     next = s;
-    var interval = now - lastArrival;
-    lastArrival = now;
-    segStart = now;
-    if (interval > MAX_INTERVAL || sceneCut) {
+
+    var rate = video.playbackRate || 1;
+    var md = (mediaTime - lastMedia) * 1000 / rate;   // 영상 기준 그림 간격(ms)
+    lastMedia = mediaTime;
+    segStart = dispTime;
+
+    var cut = false;
+    if (!(md > 0) || md > MAX_INTERVAL) cut = true;
+    if (!cut && Math.abs(thumbMean[next] - thumbMean[cur]) > FLASH) cut = true;   // 번쩍임
+    var gm = cut ? [0, 0, 0] : globalMotion(thumbs[cur], thumbs[next]);
+    if (!cut && gm[2] > SCENE_CUT) cut = true;                                   // 장면 전환
+
+    if (cut) {
       segDur = 0;
-    } else {
-      segDur = interval;
-      computeFlow(cur, next, flowABFbo);
-      computeFlow(next, cur, flowBAFbo);
+      return;
     }
+    segDur = md;
+    gShift = [gm[0] / thumbW, gm[1] / thumbH];
+    computeFlow(cur, next, flowABFbo, gShift);
+    computeFlow(next, cur, flowBAFbo, [-gShift[0], -gShift[1]]);
   }
 
-  function computeFlow(a, b, outFbo) {
+  function computeFlow(a, b, outFbo, gs) {
     var p = P.flow, i;
     gl.useProgram(p);
     gl.uniform1i(U(p, 'A'), 0);
     gl.uniform1i(U(p, 'B'), 1);
     gl.uniform1i(U(p, 'prevFlow'), 2);
     gl.uniform1f(U(p, 'lambda'), 0.002);
+    gl.uniform2f(U(p, 'gbase'), gs[0], gs[1]);
     bind(0, lumaTex[a]);
     bind(1, lumaTex[b]);
     for (i = 0; i < LEVELS.length; i++) {
@@ -335,19 +453,23 @@
     gl.uniform1i(U(P.smooth, 'src'), 0);
     gl.uniform1i(U(P.smooth, 'guide'), 1);
     gl.uniform2f(U(P.smooth, 'texel'), 1 / lumaW, 1 / lumaH);
+    gl.uniform2f(U(P.smooth, 'gflow'), gs[0], gs[1]);
+    gl.uniform2f(U(P.smooth, 'cap'), capW, capH);
     draw();
   }
 
-  function onVideoFrame() {
+  function onVideoFrame(now, meta) {
     if (!running) return;
     lastVfc = performance.now();
     vfc = video.requestVideoFrameCallback(onVideoFrame);
-    ingest();
+    var mt = meta && typeof meta.mediaTime === 'number' ? meta.mediaTime : video.currentTime;
+    var dt = meta && typeof meta.expectedDisplayTime === 'number' ? meta.expectedDisplayTime : now;
+    ingest(mt, dt);
   }
 
   // ---------------------------------------------------------------- 출력
 
-  function loop() {
+  function loop(ts) {
     if (!running) return;
     raf = requestAnimationFrame(loop);
     var now = performance.now();
@@ -355,16 +477,19 @@
     // 프레임 콜백이 오지 않는 환경 대비: 재생 중인데 300ms 넘게 소식이 없으면 직접 읽는다
     if (!video.paused && now - lastVfc > 300 && video.currentTime !== lastTime) {
       lastTime = video.currentTime;
-      ingest();
+      ingest(video.currentTime, now);
     }
 
-    var inSeg = interpOn && cur >= 0 && next >= 0 && segDur > 0 && now - segStart < segDur;
-    if (inSeg || dirty || wasSeg) {
+    var inSeg = interpOn && cur >= 0 && next >= 0 && segDur > 0 && now >= segStart && now - segStart < segDur;
+    var waiting = interpOn && cur >= 0 && next >= 0 && segDur > 0 && now < segStart;
+    if (inSeg || waiting || dirty || wasSeg) {
       dirty = false;
-      wasSeg = inSeg;
-      render(inSeg, now);
+      wasSeg = inSeg || waiting;
+      render(inSeg, waiting, now);
       outCount++;
     }
+
+    trackPerformance(ts, inSeg);
 
     if (now - statT0 >= 1000) {
       if (statsEl) statsEl.textContent = '원본 ' + srcCount + ' / 출력 ' + outCount + 'fps';
@@ -372,7 +497,31 @@
     }
   }
 
-  function render(inSeg, now) {
+  /** 자동 품질: 보간 중 화면 갱신이 자주 밀리면 한 단계 낮춘다. */
+  function trackPerformance(ts, inSeg) {
+    if (lastRaf) {
+      var dtf = ts - lastRaf;
+      if (dtf > 0 && dtf < minFrameMs) minFrameMs = dtf;
+      if (inSeg) {
+        rafCount++;
+        if (dtf > minFrameMs * 1.8) lateCount++;
+      }
+    }
+    lastRaf = ts;
+    if (!perfT0) perfT0 = ts;
+    if (ts - perfT0 > 3000) {
+      if (qualityMode === 'auto' && rafCount > 60 && lateCount / rafCount > 0.15) {
+        var i = ORDER.indexOf(autoLevel);
+        if (i < ORDER.length - 1) {
+          autoLevel = ORDER[i + 1];
+          updateQualityLabel();
+        }
+      }
+      perfT0 = ts; rafCount = 0; lateCount = 0;
+    }
+  }
+
+  function render(inSeg, waiting, now) {
     var W = canvas.width, H = canvas.height;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, W, H);
@@ -386,6 +535,8 @@
 
     if (next < 0) {
       blit(cur);
+    } else if (waiting) {
+      blit(cur);
     } else if (!inSeg) {
       blit(next);
     } else {
@@ -398,6 +549,7 @@
       gl.uniform1i(U(P.interp, 'fba'), 3);
       gl.uniform1f(U(P.interp, 't'), t);
       gl.uniform2f(U(P.interp, 'px'), capW, capH);
+      gl.uniform2f(U(P.interp, 'tx'), 1 / capW, 1 / capH);
       draw();
     }
   }
@@ -428,10 +580,17 @@
     return b;
   }
 
+  function updateQualityLabel() {
+    if (!qualityBtn) return;
+    qualityBtn.textContent = qualityMode === 'auto'
+      ? '품질: 자동(' + PRESETS[autoLevel].name + ')'
+      : '품질: ' + PRESETS[qualityMode].name;
+  }
+
   function buildUi() {
     ui = document.createElement('div');
     ui.style.cssText = 'all:initial;position:fixed;left:0;right:0;bottom:0;z-index:2147483647;display:none;' +
-      'align-items:center;padding:10px;background:rgba(0,0,0,0.7);font:14px sans-serif;color:#fff;';
+      'align-items:center;flex-wrap:wrap;padding:10px;background:rgba(0,0,0,0.7);font:14px sans-serif;color:#fff;';
     playBtn = button('일시정지', function () { if (video.paused) video.play(); else video.pause(); updatePlay(); });
     ui.appendChild(playBtn);
     ui.appendChild(button('-10초', function () { video.currentTime = Math.max(0, video.currentTime - 10); }));
@@ -442,6 +601,15 @@
       dirty = true;
     });
     ui.appendChild(interpBtn);
+    qualityBtn = button('', function () {
+      var modes = ['auto'].concat(ORDER);
+      qualityMode = modes[(modes.indexOf(qualityMode) + 1) % modes.length];
+      if (qualityMode === 'auto') autoLevel = 'balanced';
+      saveQuality();
+      updateQualityLabel();
+    });
+    updateQualityLabel();
+    ui.appendChild(qualityBtn);
     ui.appendChild(button('나가기', function () { FB.stop(); }));
     statsEl = document.createElement('span');
     statsEl.style.cssText = 'all:initial;font:13px sans-serif;color:#ccc;margin-left:8px;';
@@ -459,7 +627,7 @@
     hideTimer = setTimeout(function () { if (ui) ui.style.display = 'none'; }, 3500);
   }
 
-  // ---------------------------------------------------------------- 시작 / 종료
+  // ---------------------------------------------------------------- 영상 찾기
 
   function collectVideos(root, out) {
     var vs = root.querySelectorAll('video'), i;
@@ -537,6 +705,8 @@
     }
   });
 
+  // ---------------------------------------------------------------- 시작 / 종료
+
   FB.start = function (fromParent) {
     if (running || childActive) return;
     video = findVideo();
@@ -552,6 +722,9 @@
     }
     if (!isTop) window.parent.postMessage({ __fb: 'expand' }, '*');
     if (document.fullscreenElement && document.exitFullscreen) { try { document.exitFullscreen(); } catch (e) {} }
+
+    loadQuality();
+    autoLevel = 'balanced';
 
     canvas = document.createElement('canvas');
     canvas.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
@@ -573,10 +746,11 @@
 
     running = true;
     cur = next = -1; dirty = true; blackCount = 0; lastVfc = 0; lastTime = -1;
+    lastRaf = 0; minFrameMs = 1e9; perfT0 = 0; rafCount = 0; lateCount = 0;
     setMode(true);
     if (video.paused) { try { video.play(); } catch (e) {} }
     if (video.requestVideoFrameCallback) vfc = video.requestVideoFrameCallback(onVideoFrame);
-    ingest();
+    ingest(video.currentTime, performance.now());
     raf = requestAnimationFrame(loop);
     showUi();
   };
@@ -597,7 +771,7 @@
     }
     if (canvas && canvas.parentNode) canvas.parentNode.removeChild(canvas);
     if (ui && ui.parentNode) ui.parentNode.removeChild(ui);
-    gl = null; canvas = null; ui = null; statsEl = null; capW = capH = 0;
+    gl = null; canvas = null; ui = null; statsEl = null; qualityBtn = null; capW = capH = 0;
     setMode(false);
   };
 

@@ -207,6 +207,16 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getPref(String key) {
+            return prefs.getString("js:" + key, "");
+        }
+
+        @JavascriptInterface
+        public void setPref(String key, String value) {
+            prefs.edit().putString("js:" + key, value).apply();
+        }
+
+        @JavascriptInterface
         public void toast(String msg) {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
         }
