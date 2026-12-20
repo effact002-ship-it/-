@@ -42,9 +42,9 @@
   };
   var ORDER = ['high', 'balanced', 'saver'];
   var LEVELS = [
-    { lod: 3, radius: 6, prad: 1, psz: 1.0 },
-    { lod: 2, radius: 2, prad: 1, psz: 1.0 },
-    { lod: 1, radius: 2, prad: 1, psz: 1.5 },
+    { lod: 3, radius: 6, prad: 2, psz: 1.0 },
+    { lod: 2, radius: 3, prad: 1, psz: 1.0 },
+    { lod: 1, radius: 3, prad: 1, psz: 1.5 },
     { lod: 0, radius: 1, prad: 1, psz: 1.5 }
   ];
 
@@ -102,10 +102,13 @@
     '    vec2 off = (vec2(float(i), float(j)) - 1.0) * texel * span;\n' +
     '    c += texture(tex, uv + off).rgb;\n' +
     '  }\n' +
-    '  o = vec4(dot(c / 9.0, vec3(0.299, 0.587, 0.114)), 0.0, 0.0, 1.0);\n' +
+    '  vec3 m = c / 9.0; float y = dot(m, vec3(0.299, 0.587, 0.114));\n' +
+    '  o = vec4(y, 0.5 + 0.564 * (m.b - y), 0.5 + 0.713 * (m.r - y), 1.0);\n' +
     '}\n';
 
-  // 블록 매칭 + 서브픽셀 보정. 0 근처와 화면 전체 이동량 근처를 모두 탐색한다.
+  // 블록 매칭 + 서브픽셀 보정.
+  // 후보: (이전 단계 값), 정지, 화면 전체 이동량 근처를 모두 탐색해 한 번 틀린 값이 이어지지 않게 한다.
+  // 무늬 없는 단색 면은 어느 방향이든 똑같아 보이므로 탐색하지 않고 이전 단계 값을 쓰고, 신뢰도(a)를 낮게 둔다.
   var FS_FLOW = '#version 300 es\n' +
     'precision highp float;\n' +
     'uniform sampler2D A; uniform sampler2D B; uniform sampler2D prevFlow;\n' +
@@ -116,29 +119,38 @@
     '  float s = 0.0;\n' +
     '  for (int j = -prad; j <= prad; j++) for (int i = -prad; i <= prad; i++) {\n' +
     '    vec2 off = vec2(float(i), float(j)) * texel * psz;\n' +
-    '    s += abs(textureLod(A, uv + off, lod).r - textureLod(B, uv + off + d, lod).r);\n' +
+    '    vec3 q = abs(textureLod(A, uv + off, lod).rgb - textureLod(B, uv + off + d, lod).rgb);\n' +
+    '    s += q.r + 0.8 * (q.g + q.b);\n' +
     '  }\n' +
     '  float n = float(2 * prad + 1);\n' +
     '  return s / (n * n);\n' +
     '}\n' +
-    'float penalty(vec2 d){\n' +
-    '  return lambda * min(length(d / texel), length((d - gbase) / texel));\n' +
+    'float texture_(){\n' +
+    '  vec3 c = textureLod(A, uv, lod).rgb; float s = 0.0;\n' +
+    '  for (int j = -prad; j <= prad; j++) for (int i = -prad; i <= prad; i++) {\n' +
+    '    vec3 q = abs(textureLod(A, uv + vec2(float(i), float(j)) * texel * psz, lod).rgb - c); s += q.r + 0.8 * (q.g + q.b);\n' +
+    '  }\n' +
+    '  float n = float(2 * prad + 1);\n' +
+    '  return s / (n * n);\n' +
     '}\n' +
-    'void search(vec2 center, inout float best, inout vec2 bd){\n' +
+    'float penalty(vec2 d, vec2 p){\n' +
+    '  return lambda * min(min(length(d / texel), length((d - gbase) / texel)), length((d - p) / texel));\n' +
+    '}\n' +
+    'void search(vec2 center, vec2 p, inout float best, inout vec2 bd){\n' +
     '  for (int y = -radius; y <= radius; y++) for (int x = -radius; x <= radius; x++) {\n' +
     '    vec2 d = center + vec2(float(x), float(y)) * texel;\n' +
-    '    float c = cost(d) + penalty(d);\n' +
+    '    float c = cost(d) + penalty(d, p);\n' +
     '    if (c < best) { best = c; bd = d; }\n' +
     '  }\n' +
     '}\n' +
     'void main(){\n' +
-    '  float best = 1e9; vec2 bd = vec2(0.0);\n' +
-    '  if (usePrev == 1) {\n' +
-    '    search(textureLod(prevFlow, uv, 0.0).rg, best, bd);\n' +
-    '  } else {\n' +
-    '    search(vec2(0.0), best, bd);\n' +
-    '    if (length(gbase / texel) > 1.5) search(gbase, best, bd);\n' +
-    '  }\n' +
+    '  vec2 p = usePrev == 1 ? textureLod(prevFlow, uv, 0.0).rg : gbase;\n' +
+    '  float tx = texture_();\n' +
+    '  if (usePrev == 1 && tx < 0.012) { o = vec4(p, textureLod(prevFlow, uv, 0.0).b, 0.0); return; }\n' +
+    '  float best = 1e9; vec2 bd = p;\n' +
+    '  if (usePrev == 1) search(p, p, best, bd);\n' +
+    '  search(vec2(0.0), p, best, bd);\n' +
+    '  if (length((gbase - p) / texel) > 1.5 || usePrev == 0) search(gbase, p, best, bd);\n' +
     '  float c0 = cost(bd);\n' +
     '  float cxm = cost(bd - vec2(texel.x, 0.0)), cxp = cost(bd + vec2(texel.x, 0.0));\n' +
     '  float cym = cost(bd - vec2(0.0, texel.y)), cyp = cost(bd + vec2(0.0, texel.y));\n' +
@@ -146,7 +158,7 @@
     '  float denx = cxm - 2.0 * c0 + cxp, deny = cym - 2.0 * c0 + cyp;\n' +
     '  if (denx > 1e-5) dx = clamp(0.5 * (cxm - cxp) / denx, -0.5, 0.5);\n' +
     '  if (deny > 1e-5) dy = clamp(0.5 * (cym - cyp) / deny, -0.5, 0.5);\n' +
-    '  o = vec4(bd + vec2(dx, dy) * texel, c0, 1.0);\n' +
+    '  o = vec4(bd + vec2(dx, dy) * texel, c0, clamp(tx * 20.0, 0.0, 1.0));\n' +
     '}\n';
 
   // 그림 경계를 넘지 않는 가중 평균. 화면 전체 이동과 거의 같으면 정확히 맞춰 배경 떨림 제거.
@@ -156,13 +168,13 @@
     'uniform vec2 gflow; uniform vec2 cap;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
-    '  float gc = textureLod(guide, uv, 0.0).r;\n' +
+    '  vec3 gc = textureLod(guide, uv, 0.0).rgb;\n' +
     '  vec2 acc = vec2(0.0); float ws = 0.0;\n' +
     '  for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {\n' +
     '    vec2 q = uv + vec2(float(i), float(j)) * texel;\n' +
     '    vec4 f = texture(src, q);\n' +
-    '    float g = textureLod(guide, q, 0.0).r;\n' +
-    '    float w = 1.0 / (1.0 + f.b * 150.0) * exp(-float(i * i + j * j) * 0.15) * exp(-abs(g - gc) * 25.0);\n' +
+    '    vec3 g = textureLod(guide, q, 0.0).rgb;\n' +
+    '    float w = (0.02 + f.a) / (1.0 + f.b * 150.0) * exp(-float(i * i + j * j) * 0.15) * exp(-dot(abs(g - gc), vec3(1.0, 0.8, 0.8)) * 25.0);\n' +
     '    acc += f.rg * w; ws += w;\n' +
     '  }\n' +
     '  vec2 r = acc / max(ws, 1e-6);\n' +
@@ -192,7 +204,7 @@
     '  vec2 a7 = texture(src, uv + vec2( 0.0,  1.0) * texel).rg, a8 = texture(src, uv + vec2( 1.0, 1.0) * texel).rg;\n' +
     '  float mx = med9(a0.x, a1.x, a2.x, a3.x, c.x, a5.x, a6.x, a7.x, a8.x);\n' +
     '  float my = med9(a0.y, a1.y, a2.y, a3.y, c.y, a5.y, a6.y, a7.y, a8.y);\n' +
-    '  o = vec4(mx, my, c.b, 1.0);\n' +
+    '  o = vec4(mx, my, c.b, c.a);\n' +
     '}\n';
 
   // 보간 실패 영역 판정(그림 한 쌍마다): 움직임을 적용해도 두 그림이 안 맞거나,
@@ -207,7 +219,7 @@
     '  float e1 = abs(textureLod(LA, q, 0.0).r - textureLod(LB, q + f, 0.0).r);\n' +
     '  float e2 = abs(textureLod(LB, q, 0.0).r - textureLod(LA, q + g, 0.0).r);\n' +
     '  float c = length((f + texture(fba, q + f).rg) * cap);\n' +
-    '  return max(smoothstep(0.06, 0.18, 0.5 * (e1 + e2)), smoothstep(3.0, 10.0, c));\n' +
+    '  return max(smoothstep(0.2, 0.4, 0.5 * (e1 + e2)), smoothstep(12.0, 30.0, c));\n' +
     '}\n' +
     'void main(){\n' +
     '  float s = 0.0;\n' +
@@ -261,9 +273,8 @@
     // 선화 보호: 선 부근에서 두 그림이 어긋나면 섞지 않고 더 믿을 만한 쪽
     '  col = mix(col, wA >= wB ? a : b, m.g * smoothstep(0.08, 0.25, maxc(abs(a - b))));\n' +
     // 움직임을 믿기 어려운 곳(이펙트, 가려짐)은 억지로 늘이지 않고 가까운 원본 그림
-    '  col = mix(col, t < 0.5 ? sa : sb, 1.0 - smoothstep(0.15, 0.5, max(cA, cB)));\n' +
     // 실패 영역: 늘이지 않고 원본 그림(원래 애니의 끊어지는 움직임)
-    '  col = mix(col, t < 0.5 ? sa : sb, smoothstep(0.25, 0.6, texture(bad, uv).r));\n' +
+    '  col = mix(col, t < 0.5 ? sa : sb, smoothstep(0.6, 0.9, texture(bad, uv).r));\n' +
     // 고정 영역 보호
     '  col = mix(col, mix(sa, sb, t), m.r);\n' +
     '  o = vec4(col, 1.0);\n' +
@@ -382,7 +393,7 @@
       gl.bufferData(gl.PIXEL_PACK_BUFFER, thumbW * thumbH * 4, gl.STREAM_READ);
       slots.push({
         tex: newTex(1, gl.RGBA8, capW, capH, gl.LINEAR),
-        luma: newTex(levels, gl.R8, lumaW, lumaH, gl.LINEAR_MIPMAP_NEAREST),
+        luma: newTex(levels, gl.RGBA8, lumaW, lumaH, gl.LINEAR_MIPMAP_NEAREST),
         thumb: new Uint8Array(thumbW * thumbH),
         pbo: pbo, fence: null, state: 'free', mean: 0, media: 0, disp: 0
       });
@@ -1134,6 +1145,67 @@
     timeLabel = null; seekBar = null;
     slots = []; sets = []; pending = []; pairs = []; lastDistinct = -1; capW = capH = 0;
     setMode(false);
+  };
+
+  // ---------------------------------------------------------------- 시험대용(앱 동작에는 사용 안 함)
+  // 그림 두 장을 넣고 원하는 시점 t의 보간 결과를 받아 품질을 측정할 때 쓴다.
+  FB._test = {
+    setup: function (w, h, preset) {
+      canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      document.body.appendChild(canvas);
+      initGl();
+      qualityMode = preset || 'balanced';
+      alloc(w, h);
+      canvas.width = w; canvas.height = h;
+      return true;
+    },
+    pair: function (imgA, imgB) {
+      var ids = [0, 1], imgs = [imgA, imgB], k;
+      for (k = 0; k < 2; k++) {
+        var sl = slots[ids[k]];
+        bind(0, sl.tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, imgs[k]);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, lumaFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sl.luma, 0);
+        gl.viewport(0, 0, lumaW, lumaH);
+        gl.useProgram(P.luma);
+        bind(0, sl.tex);
+        gl.uniform1i(U(P.luma, 'tex'), 0);
+        gl.uniform2f(U(P.luma, 'texel'), 1 / capW, 1 / capH);
+        gl.uniform1f(U(P.luma, 'span'), procDiv / 3);
+        draw();
+        bind(0, sl.luma);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sl.luma, THUMB_LEVEL);
+        gl.readPixels(0, 0, thumbW, thumbH, gl.RGBA, gl.UNSIGNED_BYTE, thumbBuf);
+        for (var i = 0; i < thumbW * thumbH; i++) sl.thumb[i] = thumbBuf[i * 4];
+      }
+      var gm = globalMotion(slots[0].thumb, slots[1].thumb);
+      var gs = [gm[0] / thumbW, gm[1] / thumbH];
+      computeFlow(0, 1, sets[0].abFbo, gs);
+      computeFlow(1, 0, sets[0].baFbo, [-gs[0], -gs[1]]);
+      computeMask(0, 1, sets[0]);
+      computeBad(0, 1, sets[0]);
+      return { gx: gm[0], gy: gm[1], resid: gm[2], cut: gm[2] > SCENE_CUT };
+    },
+    flow: function (which, level) {
+      var tex = which === 'ba' ? sets[0].ba : which === 'lv' ? lvTex[level] : sets[0].ab;
+      var w = which === 'lv' ? lvW[level] : lumaW, h = which === 'lv' ? lvH[level] : lumaH;
+      var fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      var buf = new Float32Array(w * h * 4);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, buf);
+      gl.deleteFramebuffer(fb);
+      return { w: w, h: h, data: Array.from(buf) };
+    },
+    render: function (t) {
+      lastDistinct = 1;
+      render({ a: 0, b: 1, set: 0, start: 0, end: 1 }, t);
+      return canvas.toDataURL('image/png');
+    }
   };
 
   FB.toggle = function () { if (running || childActive) FB.stop(); else FB.start(); };
