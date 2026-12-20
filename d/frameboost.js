@@ -66,7 +66,7 @@
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
-  var audioSync = true, audioState = '';
+  var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
   var slots = [], sets = [], pending = [], pairs = [], lastDistinct = -1;
   var lumaFbo = null, thumbBuf = null;
@@ -108,6 +108,7 @@
     engineMode = getPref('engine') === 'classic' ? 'classic' : 'nn';
     lookCap = parseInt(getPref('look'), 10) || 500; if (LOOK_CAPS.indexOf(lookCap) < 0) lookCap = 500;
     audioSync = getPref('async') !== '0';
+    smallVideo = getPref('smallv') !== '0';
   }
 
   // ---------------------------------------------------------------- 셰이더
@@ -681,7 +682,7 @@
     var set = cut ? -1 : freeSet();
     if (cut) D.cut++; else if (set < 0) D.noset++;
     if (!cut && set >= 0) {
-      if (net) { runNet(a, b, sets[set], set, A.disp + latency); }
+      if (net) { if (interpOn) runNet(a, b, sets[set], set, A.disp + latency); else sets[set].nn = false; }
       else {
       sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
@@ -738,6 +739,11 @@
           lines.push(PRESETS[lv[j]].name + ' ' + k + ': 텍스처 ' + r['tex ' + k] + ' / 버퍼 ' + (r['ubo ' + k] !== undefined ? r['ubo ' + k] : '불가' + (net.uboErr ? '(' + net.uboErr + ')' : '')));
         }
         lines.push('선택: ' + (best === 'ubo' ? '버퍼' : '텍스처'));
+        // 화면 그리기 1회 비용(보간 합성 + 화면 출력): 이게 크면 신경망과 무관하게 화면 갱신이 떨어짐
+        var px = new Uint8Array(4), t0 = performance.now(), n = 20;
+        for (var d = 0; d < n; d++) { render(pairs.length ? pairs[0] : null, pairs.length ? (pairs[0].start + pairs[0].end) / 2 : 0); }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        lines.push('화면 그리기 1회 ' + ((performance.now() - t0) / n).toFixed(1) + 'ms (캔버스 ' + canvas.width + 'x' + canvas.height + ')');
         benchText = lines.join('\n'); benchUntil = performance.now() + 30000;
         net.key = [null, null];
         for (var q = 0; q < pairs.length; q++) { var p = pairs[q]; if (p.set >= 0 && !sets[p.set].nn) runNet(p.a, p.b, sets[p.set], p.set, p.start); }
@@ -1110,7 +1116,7 @@
   // ---------------------------------------------------------------- 조작 화면
 
   var fab = null, panel = null, osdEl = null, subEl = null, backdrop = null;
-  var playBtn = null, interpBtn = null, qualityBtn = null, targetBtn = null, fitBtn = null, osdBtn = null, engineBtn = null, lookBtn = null, audioBtn = null;
+  var playBtn = null, interpBtn = null, qualityBtn = null, targetBtn = null, fitBtn = null, osdBtn = null, engineBtn = null, lookBtn = null, audioBtn = null, videoBtn = null;
   var seekBar = null, timeLabel = null, seeking = false, hideTimer = 0, subTimer = 0, lastSub = '';
 
   var BTN_CSS = 'all:initial;font:15px sans-serif;color:#fff;background:#3a3a3a;border-radius:8px;' +
@@ -1194,6 +1200,8 @@
     });
     row2.appendChild(audioBtn);
     row2.appendChild(btn('속도 측정', runBench));
+    videoBtn = btn('', function () { smallVideo = !smallVideo; setPref('smallv', smallVideo ? '1' : '0'); hideVideo(); });
+    row2.appendChild(videoBtn);
     targetBtn = btn('', function () {
       targetFps = TARGETS[(TARGETS.indexOf(targetFps) + 1) % TARGETS.length];
       setPref('target', String(targetFps));
@@ -1228,6 +1236,7 @@
     engineBtn.textContent = engineMode === 'nn' ? '엔진: 신경망' : '엔진: 기본';
     lookBtn.textContent = '미리 계산 최대 ' + (lookCap / 1000) + '초';
     audioBtn.textContent = audioSync ? '소리 맞춤 ON' : '소리 맞춤 OFF';
+    videoBtn.textContent = smallVideo ? '원본 영상: 작게' : '원본 영상: 그대로';
     fitBtn.textContent = fillMode ? '화면: 채우기' : '화면: 맞춤';
     osdBtn.textContent = osdOn ? '정보 ON' : '정보 OFF';
   }
@@ -1296,13 +1305,11 @@
     var CANVAS_CSS = 'all:initial;position:fixed;left:0;top:0;width:100vw;height:100vh;' +
       'background:#000;touch-action:manipulation;display:block;';
     container = findContainer(video);
+    videoCss = video.style.cssText;
     if (container) {
       containerCss = container.style.cssText;
-      videoCss = video.style.cssText;
       fitContainer();
-      // 원본 영상이 캔버스보다 위에 그려지는 사이트가 있어 거의 투명하게(0이면 갱신이 멈출 수 있음)
-      video.style.cssText += ';width:100% !important;height:100% !important;object-fit:contain !important;' +
-        'opacity:0.01 !important;';
+      hideVideo();
       canvas.style.cssText = CANVAS_CSS;
       video.insertAdjacentElement('afterend', canvas);
       var r = container.getBoundingClientRect(), bx = videoBox();
@@ -1312,6 +1319,7 @@
     }
     canvas.style.cssText = CANVAS_CSS + 'z-index:2147483646;';
     document.documentElement.appendChild(canvas);
+    if (smallVideo) hideVideo();
   }
 
   /** 영상 비율에 맞춘 화면 안 상자 [left, top, width, height] (맞춤: 화면 안에 다 보이게, 채우기: 화면을 덮게) */
@@ -1334,6 +1342,21 @@
       'width:' + b[2] + 'px !important;height:' + b[3] + 'px !important;max-width:none !important;max-height:none !important;' +
       'min-width:0 !important;min-height:0 !important;padding:0 !important;' +
       'z-index:2147483646 !important;margin:0 !important;transform:none !important;background:transparent !important;';
+  }
+
+  /**
+   * 원본 영상 숨기기. 화면에 큰 영상이 있으면 안드로이드 브라우저가 화면을 영상용(60Hz)으로 낮추는 경우가 있어
+   * 기본은 화면 구석 4픽셀 크기로 줄인다(재생과 소리는 그대로). '그대로'는 전처럼 화면 크기에 거의 투명하게.
+   * (완전히 투명하거나 숨기면 프레임 갱신이 멈추는 사이트가 있어 아주 작게만 보이게 둔다)
+   */
+  function hideVideo() {
+    if (!video) return;
+    if (smallVideo) {
+      video.style.cssText = videoCss + ';position:fixed !important;left:0 !important;top:0 !important;width:4px !important;height:4px !important;' +
+        'min-width:0 !important;min-height:0 !important;max-width:4px !important;max-height:4px !important;transform:none !important;opacity:0.01 !important;';
+    } else {
+      video.style.cssText = videoCss + ';width:100% !important;height:100% !important;object-fit:contain !important;opacity:0.01 !important;';
+    }
   }
 
   function restoreContainer() {
@@ -1618,6 +1641,7 @@
       if (e && e.parentNode) e.parentNode.removeChild(e);
     });
     restoreContainer();
+    if (video) video.style.cssText = videoCss;
     gl = null; canvas = null; fab = null; panel = null; osdEl = null; subEl = null; backdrop = null;
     timeLabel = null; seekBar = null;
     slots = []; sets = []; pending = []; pairs = []; lastDistinct = -1; capW = capH = 0;

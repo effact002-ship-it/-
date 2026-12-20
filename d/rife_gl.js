@@ -413,18 +413,25 @@
 
   /** 속도 측정: 크기별로 신경망 1회(두 그림 특징 포함) 시간(ms). 각 모드 3회 중 최솟값 */
   Net.prototype.bench = function (srcA, srcB, sizes, modes) {
-    var gl = this.gl, out = {}, keep = this.size ? this.size.slice() : null, keepMode = this.mode, px = new Uint8Array(4);
-    var sync = function () { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
+    var gl = this.gl, out = {}, keep = this.size ? this.size.slice() : null, keepMode = this.mode, px = new Float32Array(4), self = this;
+    // GPU가 끝날 때까지 기다림: 결과(움직임, RGBA16F)를 float로 1픽셀 읽는다(형식이 맞아야 실제로 기다림)
+    var sync = function () {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, self.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, self.out.flow, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px);
+      var err = gl.getError(); if (err) throw new Error('측정 동기화 실패 ' + err);
+    };
     for (var m = 0; m < modes.length; m++) {
       if (modes[m] === 'ubo' && !this.uboOk) continue;
       this.mode = modes[m];
       for (var i = 0; i < sizes.length; i++) {
         this.setSize(sizes[i][0], sizes[i][1]);
-        this.runAll(srcA, srcB, 0.5); gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); sync();
+        this.runAll(srcA, srcB, 0.5); sync();
         var best = 1e9;
         for (var r = 0; r < 3; r++) {
           var t0 = performance.now();
-          this.runAll(srcA, srcB, 0.5); gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); sync();
+          this.runAll(srcA, srcB, 0.5); sync();
           best = Math.min(best, performance.now() - t0);
         }
         out[modes[m] + ' ' + sizes[i][0] + 'x' + sizes[i][1]] = Math.round(best);
