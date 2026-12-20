@@ -56,7 +56,7 @@
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
   var slots = [], sets = [], pending = [], pairs = [], lastDistinct = -1;
   var lumaFbo = null, thumbBuf = null;
-  var lvTex = [], lvFbo = [], lvW = [], lvH = [];
+  var lvTex = [], lvFbo = [], lvW = [], lvH = [], medTex = null, medFbo = null;
   var latency = 110, recentDur = [];
   var dirty = true, lastDraw = 0, lastVfc = 0, lastTime = -1, blackCount = 0;
   // 통계
@@ -171,6 +171,50 @@
     '  o = vec4(r, 0.0, 1.0);\n' +
     '}\n';
 
+  // 움직임 값 중간값 필터(3x3): 혼자 튀는 값을 없애 선이 찢어지는 것을 막는다
+  var FS_MEDIAN = '#version 300 es\n' +
+    'precision highp float;\n' +
+    'uniform sampler2D src; uniform vec2 texel;\n' +
+    'in vec2 uv; out vec4 o;\n' +
+    'void s2(inout float a, inout float b){ float t = min(a, b); b = max(a, b); a = t; }\n' +
+    'float med9(float p0, float p1, float p2, float p3, float p4, float p5, float p6, float p7, float p8){\n' +
+    '  s2(p1,p2); s2(p4,p5); s2(p7,p8); s2(p0,p1); s2(p3,p4); s2(p6,p7);\n' +
+    '  s2(p1,p2); s2(p4,p5); s2(p7,p8); s2(p0,p3); s2(p5,p8); s2(p4,p7);\n' +
+    '  s2(p3,p6); s2(p1,p4); s2(p2,p5); s2(p4,p7); s2(p4,p2); s2(p6,p4);\n' +
+    '  s2(p4,p2);\n' +
+    '  return p4;\n' +
+    '}\n' +
+    'void main(){\n' +
+    '  vec4 c = texture(src, uv);\n' +
+    '  vec2 a0 = texture(src, uv + vec2(-1.0, -1.0) * texel).rg, a1 = texture(src, uv + vec2(0.0, -1.0) * texel).rg;\n' +
+    '  vec2 a2 = texture(src, uv + vec2( 1.0, -1.0) * texel).rg, a3 = texture(src, uv + vec2(-1.0, 0.0) * texel).rg;\n' +
+    '  vec2 a5 = texture(src, uv + vec2( 1.0,  0.0) * texel).rg, a6 = texture(src, uv + vec2(-1.0, 1.0) * texel).rg;\n' +
+    '  vec2 a7 = texture(src, uv + vec2( 0.0,  1.0) * texel).rg, a8 = texture(src, uv + vec2( 1.0, 1.0) * texel).rg;\n' +
+    '  float mx = med9(a0.x, a1.x, a2.x, a3.x, c.x, a5.x, a6.x, a7.x, a8.x);\n' +
+    '  float my = med9(a0.y, a1.y, a2.y, a3.y, c.y, a5.y, a6.y, a7.y, a8.y);\n' +
+    '  o = vec4(mx, my, c.b, 1.0);\n' +
+    '}\n';
+
+  // 보간 실패 영역 판정(그림 한 쌍마다): 움직임을 적용해도 두 그림이 안 맞거나,
+  // 앞뒤 움직임이 서로 모순되는 곳. 주변까지 평균 내어 영역 단위로 판정한다.
+  var FS_BAD = '#version 300 es\n' +
+    'precision highp float;\n' +
+    'uniform sampler2D LA; uniform sampler2D LB; uniform sampler2D fab; uniform sampler2D fba;\n' +
+    'uniform vec2 texel; uniform vec2 cap;\n' +
+    'in vec2 uv; out vec4 o;\n' +
+    'float badAt(vec2 q){\n' +
+    '  vec2 f = texture(fab, q).rg, g = texture(fba, q).rg;\n' +
+    '  float e1 = abs(textureLod(LA, q, 0.0).r - textureLod(LB, q + f, 0.0).r);\n' +
+    '  float e2 = abs(textureLod(LB, q, 0.0).r - textureLod(LA, q + g, 0.0).r);\n' +
+    '  float c = length((f + texture(fba, q + f).rg) * cap);\n' +
+    '  return max(smoothstep(0.06, 0.18, 0.5 * (e1 + e2)), smoothstep(3.0, 10.0, c));\n' +
+    '}\n' +
+    'void main(){\n' +
+    '  float s = 0.0;\n' +
+    '  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) s += badAt(uv + vec2(float(i), float(j)) * texel * 1.5);\n' +
+    '  o = vec4(s / 9.0, 0.0, 0.0, 1.0);\n' +
+    '}\n';
+
   // 그림 한 쌍마다 한 번: r = 고정 영역(두 그림의 같은 자리 색이 같음), g = 선(윤곽선) 강도
   var FS_MASK = '#version 300 es\n' +
     'precision mediump float;\n' +
@@ -194,6 +238,7 @@
   var FS_INTERP = '#version 300 es\n' +
     'precision highp float;\n' +
     'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D fab; uniform sampler2D fba; uniform sampler2D mask;\n' +
+    'uniform sampler2D bad;\n' +
     'uniform float t; uniform vec2 px;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'float maxc(vec3 v){ return max(v.r, max(v.g, v.b)); }\n' +
@@ -217,6 +262,8 @@
     '  col = mix(col, wA >= wB ? a : b, m.g * smoothstep(0.08, 0.25, maxc(abs(a - b))));\n' +
     // 움직임을 믿기 어려운 곳(이펙트, 가려짐)은 억지로 늘이지 않고 가까운 원본 그림
     '  col = mix(col, t < 0.5 ? sa : sb, 1.0 - smoothstep(0.15, 0.5, max(cA, cB)));\n' +
+    // 실패 영역: 늘이지 않고 원본 그림(원래 애니의 끊어지는 움직임)
+    '  col = mix(col, t < 0.5 ? sa : sb, smoothstep(0.25, 0.6, texture(bad, uv).r));\n' +
     // 고정 영역 보호
     '  col = mix(col, mix(sa, sb, t), m.r);\n' +
     '  o = vec4(col, 1.0);\n' +
@@ -279,6 +326,8 @@
     P.smooth = prog(FS_SMOOTH);
     P.interp = prog(FS_INTERP);
     P.mask = prog(FS_MASK);
+    P.median = prog(FS_MEDIAN);
+    P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
     capW = capH = 0;
   }
@@ -297,9 +346,11 @@
       var st = sets[i];
       gl.deleteTexture(st.ab); gl.deleteTexture(st.ba); gl.deleteTexture(st.mask);
       gl.deleteFramebuffer(st.abFbo); gl.deleteFramebuffer(st.baFbo); gl.deleteFramebuffer(st.maskFbo);
+      gl.deleteTexture(st.bad); gl.deleteFramebuffer(st.badFbo);
     }
     for (i = 0; i < lvTex.length; i++) { gl.deleteTexture(lvTex[i]); gl.deleteFramebuffer(lvFbo[i]); }
     gl.deleteFramebuffer(lumaFbo);
+    gl.deleteTexture(medTex); gl.deleteFramebuffer(medFbo);
     slots = []; sets = []; lvTex = []; lvFbo = [];
     capW = capH = 0;
   }
@@ -344,11 +395,15 @@
       lvTex[i] = newTex(1, gl.RGBA16F, lvW[i], lvH[i], gl.LINEAR);
       lvFbo[i] = newFbo(lvTex[i]);
     }
+    medTex = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
+    medFbo = newFbo(medTex);
     for (i = 0; i < NSET; i++) {
       var ab = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
       var ba = newTex(1, gl.RGBA16F, lumaW, lumaH, gl.LINEAR);
       var mk = newTex(1, gl.RGBA8, maskW, maskH, gl.LINEAR);
-      sets.push({ ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk) });
+      var bd = newTex(1, gl.R8, lumaW, lumaH, gl.LINEAR);
+      sets.push({ ab: ab, abFbo: newFbo(ab), ba: ba, baFbo: newFbo(ba), mask: mk, maskFbo: newFbo(mk),
+        bad: bd, badFbo: newFbo(bd) });
     }
     resetTimeline();
     resize();
@@ -512,6 +567,7 @@
       computeFlow(a, b, sets[set].abFbo, gs);
       computeFlow(b, a, sets[set].baFbo, [-gs[0], -gs[1]]);
       computeMask(a, b, sets[set]);
+      computeBad(a, b, sets[set]);
     }
     var start = A.disp + latency, end = B.disp + latency;
     var now = performance.now();
@@ -543,10 +599,18 @@
       gl.uniform1i(U(p, 'usePrev'), i > 0 ? 1 : 0);
       draw();
     }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, medFbo);
+    gl.viewport(0, 0, lumaW, lumaH);
+    gl.useProgram(P.median);
+    bind(0, lvTex[LEVELS.length - 1]);
+    gl.uniform1i(U(P.median, 'src'), 0);
+    gl.uniform2f(U(P.median, 'texel'), 1 / lumaW, 1 / lumaH);
+    draw();
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, outFbo);
     gl.viewport(0, 0, lumaW, lumaH);
     gl.useProgram(P.smooth);
-    bind(0, lvTex[LEVELS.length - 1]);
+    bind(0, medTex);
     bind(1, slots[a].luma);
     gl.uniform1i(U(P.smooth, 'src'), 0);
     gl.uniform1i(U(P.smooth, 'guide'), 1);
@@ -564,6 +628,20 @@
     gl.uniform1i(U(P.mask, 'FA'), 0);
     gl.uniform1i(U(P.mask, 'FB'), 1);
     gl.uniform2f(U(P.mask, 'tx'), 1 / capW, 1 / capH);
+    draw();
+  }
+
+  function computeBad(a, b, st) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, st.badFbo);
+    gl.viewport(0, 0, lumaW, lumaH);
+    gl.useProgram(P.bad);
+    bind(0, slots[a].luma); bind(1, slots[b].luma); bind(2, st.ab); bind(3, st.ba);
+    gl.uniform1i(U(P.bad, 'LA'), 0);
+    gl.uniform1i(U(P.bad, 'LB'), 1);
+    gl.uniform1i(U(P.bad, 'fab'), 2);
+    gl.uniform1i(U(P.bad, 'fba'), 3);
+    gl.uniform2f(U(P.bad, 'texel'), 1 / lumaW, 1 / lumaH);
+    gl.uniform2f(U(P.bad, 'cap'), capW, capH);
     draw();
   }
 
@@ -629,7 +707,8 @@
     var t = (now - p.start) / (p.end - p.start);
     var st = sets[p.set];
     gl.useProgram(P.interp);
-    bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.ab); bind(3, st.ba); bind(4, st.mask);
+    bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.ab); bind(3, st.ba); bind(4, st.mask); bind(5, st.bad);
+    gl.uniform1i(U(P.interp, 'bad'), 5);
     gl.uniform1i(U(P.interp, 'FA'), 0);
     gl.uniform1i(U(P.interp, 'FB'), 1);
     gl.uniform1i(U(P.interp, 'fab'), 2);
