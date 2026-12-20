@@ -30,10 +30,14 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.Toast;
 
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 
 /** 브라우저 화면. 웹 동영상에서 '보간'을 누르면 보간 화면으로 전체화면 재생한다. */
 public class MainActivity extends Activity {
@@ -105,6 +109,12 @@ public class MainActivity extends Activity {
         s.setBuiltInZoomControls(true);
         s.setDisplayZoomControls(false);
         web.addJavascriptInterface(new Bridge(), "FBAndroid");
+        // 페이지 안에 삽입된 다른 사이트 플레이어(iframe)에도 스크립트를 넣는다
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(web, script, Collections.singleton("*"));
+            } catch (Exception ignored) { }
+        }
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {

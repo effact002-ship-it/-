@@ -424,8 +424,16 @@
 
   // ---------------------------------------------------------------- 시작 / 종료
 
+  function collectVideos(root, out) {
+    var vs = root.querySelectorAll('video'), i;
+    for (i = 0; i < vs.length; i++) out.push(vs[i]);
+    var all = root.querySelectorAll('*');
+    for (i = 0; i < all.length; i++) if (all[i].shadowRoot) collectVideos(all[i].shadowRoot, out);
+    return out;
+  }
+
   function findVideo() {
-    var vs = document.querySelectorAll('video'), best = null, bestScore = -1;
+    var vs = collectVideos(document, []), best = null, bestScore = -1;
     for (var i = 0; i < vs.length; i++) {
       var v = vs[i], r = v.getBoundingClientRect();
       var score = r.width * r.height + (v.paused ? 0 : 1e9) + (v.readyState >= 2 ? 1e8 : 0);
@@ -434,10 +442,78 @@
     return best;
   }
 
-  FB.start = function () {
-    if (running) return;
+  // ---------------------------------------------------------------- 프레임(iframe) 간 연동
+  // 영상이 iframe 안에 있으면: 위에서 아래로 'start'를 전달하고,
+  // 영상을 찾은 프레임은 위로 'expand'를 보내 자기 iframe을 화면 전체로 펼치게 한다.
+
+  var isTop = (window.top === window);
+  var expanded = null, expandedCss = '', childActive = false, notFoundTimer = 0;
+
+  function iframes() {
+    var list = [], f = document.querySelectorAll('iframe, frame');
+    for (var i = 0; i < f.length; i++) list.push(f[i]);
+    return list;
+  }
+
+  function broadcast(msg) {
+    var f = iframes();
+    for (var i = 0; i < f.length; i++) {
+      try { f[i].contentWindow.postMessage(msg, '*'); } catch (e) {}
+    }
+    return f.length;
+  }
+
+  function frameOf(source) {
+    var f = iframes();
+    for (var i = 0; i < f.length; i++) if (f[i].contentWindow === source) return f[i];
+    return null;
+  }
+
+  function collapse() {
+    if (expanded) { expanded.style.cssText = expandedCss; expanded = null; }
+    childActive = false;
+  }
+
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (!d || typeof d !== 'object' || !d.__fb) return;
+    if (d.__fb === 'start') {
+      FB.start(true);
+    } else if (d.__fb === 'stop') {
+      FB.stop();
+    } else if (d.__fb === 'expand') {
+      var el = frameOf(e.source);
+      if (el && expanded !== el) {
+        collapse();
+        expanded = el;
+        expandedCss = el.style.cssText;
+        el.style.cssText = 'position:fixed !important;left:0 !important;top:0 !important;' +
+          'width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;' +
+          'z-index:2147483647 !important;border:0 !important;margin:0 !important;transform:none !important;';
+      }
+      childActive = true;
+      clearTimeout(notFoundTimer);
+      if (!isTop) window.parent.postMessage({ __fb: 'expand' }, '*');
+    } else if (d.__fb === 'collapse') {
+      collapse();
+      if (!isTop) window.parent.postMessage({ __fb: 'collapse' }, '*');
+    }
+  });
+
+  FB.start = function (fromParent) {
+    if (running || childActive) return;
     video = findVideo();
-    if (!video) { toast('이 페이지에서 동영상을 찾지 못했어요. 영상을 먼저 재생해 주세요.'); return; }
+    if (!video) {
+      var n = broadcast({ __fb: 'start' });
+      if (!fromParent) {
+        clearTimeout(notFoundTimer);
+        notFoundTimer = setTimeout(function () {
+          if (!childActive) toast('이 페이지에서 동영상을 찾지 못했어요. 영상을 먼저 재생해 주세요.');
+        }, n ? 1500 : 0);
+      }
+      return;
+    }
+    if (!isTop) window.parent.postMessage({ __fb: 'expand' }, '*');
     if (document.fullscreenElement && document.exitFullscreen) { try { document.exitFullscreen(); } catch (e) {} }
 
     canvas = document.createElement('canvas');
@@ -469,6 +545,10 @@
   };
 
   FB.stop = function () {
+    var wasRunning = running;
+    if (childActive) { broadcast({ __fb: 'stop' }); collapse(); }
+    if (!wasRunning) { if (isTop) setMode(false); return; }
+    if (!isTop) window.parent.postMessage({ __fb: 'collapse' }, '*');
     running = false;
     cancelAnimationFrame(raf);
     if (video && vfc && video.cancelVideoFrameCallback) { try { video.cancelVideoFrameCallback(vfc); } catch (e) {} }
@@ -484,6 +564,6 @@
     setMode(false);
   };
 
-  FB.toggle = function () { if (running) FB.stop(); else FB.start(); };
-  FB.isOn = function () { return running; };
+  FB.toggle = function () { if (running || childActive) FB.stop(); else FB.start(); };
+  FB.isOn = function () { return running || childActive; };
 })();
