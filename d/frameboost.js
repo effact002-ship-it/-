@@ -59,7 +59,7 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
-  var stepCap = 6, smoothRun = 0, lastSteps = 0, lastDt = 0;
+  var stepCap = 12, smoothRun = 0, lastSteps = 0, lastDt = 0;
   var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '';
@@ -728,8 +728,8 @@
       budget = Math.max(budget, Math.ceil(remain / frames));
     }
     // 직전 프레임이 늦었으면 프레임당 단계 수를 줄이고, 계속 매끄러우면 조금씩 늘린다
-    if (lastDt > frameMs * 1.45 && lastSteps > 1) { stepCap = Math.max(1, Math.floor(stepCap * 0.6)); smoothRun = 0; }
-    else if (lastDt < frameMs * 1.15 && ++smoothRun > 15) { stepCap = Math.min(80, stepCap + 1); smoothRun = 0; }
+    if (lastDt > frameMs * 1.6 && lastSteps > 2) { stepCap = Math.max(2, Math.floor(stepCap * 0.7)); smoothRun = 0; }
+    else if (lastDt < frameMs * 1.25 && ++smoothRun >= 8) { stepCap = Math.min(400, Math.ceil(stepCap * 1.3)); smoothRun = 0; }
     budget = Math.max(1, Math.min(budget, stepCap));
     lastSteps = budget;
     try {
