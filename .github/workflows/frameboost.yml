@@ -1,0 +1,42 @@
+name: FrameBoost APK
+
+on:
+  push:
+    paths:
+      - 'FrameBoost/**'
+      - '.github/workflows/frameboost.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build APK
+        working-directory: FrameBoost
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp FrameBoost/app/build/outputs/apk/debug/app-debug.apk FrameBoost.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: frameboost-build-${{ github.run_number }}
+          name: FrameBoost build ${{ github.run_number }}
+          body: 태블릿에서 FrameBoost.apk를 눌러 받아 설치하세요.
+          files: FrameBoost.apk
+          make_latest: true
