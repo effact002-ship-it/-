@@ -3,6 +3,19 @@
 안드로이드 태블릿(Lenovo 小新 Pad Pro, ZUI, 122Hz)에서 웹 애니 영상을 실시간 프레임 보간하는 앱.
 사용자는 Lossless Scaling 수준의 애니 특화 보간을 원함. 답변은 한국어, 이모지 금지, 진행 상황을 자주 보고.
 
+## 현재 방향 (build-21~): 신경망 보간
+- 기본 엔진(블록 매칭)은 움직이는 부분이 깨져 사용자가 불만족 -> 신경망(RIFE 4.16 lite)으로 전환. 목표: 보면서 전혀 어색하지 않은 수준.
+- `assets/rife_gl.js` : RIFE 4.16 lite를 WebGL2 셰이더로 직접 구현(합성곱/전치합성곱/조립/픽셀셔플). 가중치 `assets/rife416l.bin`(float16 5MB)+`rife416l.json`.
+  ONNX(vs-mlrt external-models rife_v2/rife_v4.16_lite.onnx, MIT)에서 bench/rife_export.py로 추출. 잔차 블록 beta는 가중치에 미리 곱함.
+- 앱: MainActivity가 rife_gl.js+frameboost.js를 같이 주입, 가중치는 브리지 nnMeta/nnParts/nnPart(1MB base64 조각)로 전달(사이트 CSP 회피).
+- 엔진: 그림 쌍마다 t=0.5에서 신경망 1회 -> 움직임(중간->A, 중간->B)과 섞는 비율 저장 -> 출력 프레임은 FS_NN이 움직임을 2t, 2(1-t)배로 써서 합성.
+  품질 단계별 신경망 가로: 고품질 960 / 균형 640 / 절전 480 (32의 배수). 신경망이 그림 간격을 못 따라가면 자동 품질이 낮춤.
+  메뉴 '엔진: 신경망/기본' 전환, 화면 정보에 '쌍당 ms'(fence로 측정) 표시.
+- 점수(PC GPU, 앱 엔진 그대로): 신경망 고품질 36.90 / 균형 36.48 / 절전 35.62, 기본 엔진 33.52. 출력마다 신경망을 돌리면 37.40(참고).
+- PC 실험 도구: bench/rife_bench.py(ONNX 모델 비교), flowtest.py(쌍당 1회 방식 검증), rifetest.js(WebGL 구현 vs ONNX 오차), riferun.js.
+  PC 폴더 C:\Users\1\fbbench\models(RIFE ONNX 여러 버전), \rife(가중치/정답). 큰 파일은 저장소 fbdev 가지(빌드 안 됨)에 올리고 PC에서 pull.ps1 <커밋>으로 받음.
+- 다음 할 일: 실기기(태블릿, S25 엣지) 쌍당 ms 확인 -> 느리면 셰이더 최적화(MRT로 출력 여러 층 동시, 가중치 UBO), 결과 보고 보정(애니 데이터 미세학습 검토).
+
 ## 구조
 - `app/src/main/java/.../MainActivity.java`: 앱 내 브라우저(WebView). 상단 '보간' 버튼, 사이트 전체화면 버튼을 가로채 보간 모드 진입. JS 브리지 FBAndroid(onMode, toast, getPref/setPref, setRefresh).
 - `app/src/main/assets/frameboost.js`: 보간 엔진(WebGL2). 모든 프레임(iframe 포함)에 주입됨.
