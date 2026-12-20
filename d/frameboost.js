@@ -59,6 +59,7 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
+  var batchFence = null, batchCap = 8, batchSlow = false;
   var allocNnW = 0, stepCap = 4, smoothRun = 0, lastSteps = 0, lastDt = 0, dts = [];
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
@@ -397,7 +398,7 @@
     P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
     P.nn = prog(FS_NN);
-    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0;
+    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0; batchFence = null; batchCap = 8; batchSlow = false;
     if (engineMode === 'nn') initNet();
     P.splat = prog(FS_SPLAT, VS_SPLAT);
     capW = capH = 0;
@@ -752,9 +753,18 @@
       var frames = pr ? Math.max(1, (pr.start - now) / frameMs - 1) : 1;
       budget = Math.max(budget, Math.ceil(remain / frames));
     }
-    // 기준은 평소 프레임 간격(중앙값): 화면이 60Hz로 도는 기기를 '느리다'고 오판하지 않게
-    // 마감(구간이 화면에 나올 시각)까지 끝나도록 나눠 실행(build-23 방식). 프레임 간격 기반 조절은 폰에서 역효과라 뺌
-    budget = Math.max(2, Math.min(budget, 80));
+    // GPU가 앞 묶음을 아직 못 끝냈으면 이번 프레임은 넣지 않는다(쌓이면 화면 출력이 그 뒤에 밀려 멈칫함).
+    // 다음 프레임까지 못 끝낼 만큼 무거우면 묶음 크기를 줄이고, 제때 끝나면 조금씩 늘린다.
+    if (batchFence) {
+      if (gl.getSyncParameter(batchFence, gl.SYNC_STATUS) !== gl.SIGNALED) {
+        if (!batchSlow) { batchCap = Math.max(1, Math.floor(batchCap / 2)); batchSlow = true; }
+        return;
+      }
+      gl.deleteSync(batchFence); batchFence = null;
+      if (!batchSlow) batchCap = Math.min(80, batchCap + 1);
+      batchSlow = false;
+    }
+    budget = Math.max(1, Math.min(budget, batchCap));
     try {
       while (budget > 0 && jobs.length) {
         var j = jobs[0];
@@ -770,6 +780,7 @@
           while (jobs.length && !pairUsesSet(jobs[0].set)) jobs.shift();
         }
       }
+      batchFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
     } catch (e) { jobs = []; netFail(e); }
   }
@@ -995,6 +1006,7 @@
       var capNow = audioOn() ? 0 : 300; // 소리 맞춤이면 지연은 고정(lookCap)이라 여유를 더 늘릴 수 없음
       if (nnMissSec > 1) { if (nnBoost < capNow) nnBoost = Math.min(capNow, nnBoost + 60); else nnBusy = true; }
       else if (nnBoost > 0) nnBoost = Math.max(0, nnBoost - 15);
+      if (nnMissSec >= 3 && qualityMode === 'auto') { slowSecs = 1; nnBusy = true; } // 늦음이 잦으면 바로 낮춤
       nnMissSec = 0;
     }
     updateAudioDelay();
