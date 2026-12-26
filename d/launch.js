@@ -52,6 +52,8 @@ const FULLSCREEN_JS = `(() => {
   let tagTitle = async () => {}, untagTitle = async () => {}, player = null;
   const subQ = []; let subTarget = null;
   const TAG = 'FBSRC';
+  // FB_PROC=프로그램 이름(예: GOM): 그 프로그램의 가장 큰 창에 영문 표시를 붙여 자동으로 고름
+  const runRT = (extra) => new Promise(ok => { const p = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'retitle.ps1'), '-proc', process.env.FB_PROC].concat(extra), { windowsHide: true }); let o = ''; p.stdout.on('data', d => o += d); p.on('exit', () => ok(o.trim())); });
   if (!ANY) {
   if (!(await up())) {
     log('라프텔 크롬 켜는 중');
@@ -206,13 +208,11 @@ const FULLSCREEN_JS = `(() => {
     document.addEventListener('wheel', e => { if (own(e)) return; window.__fbInput({ m: 'mouseWheel', x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, dx: e.deltaX, dy: e.deltaY, mod: mod(e) }); }, { capture: true, passive: true });
   });
   await v.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 60000 });
+  if (ANY && process.env.FB_PROC) { log('창 표시: ' + await runRT([])); await sleep(500); }
   await tagTitle();
   if (!ANY) { await player.bringToFront().catch(() => {}); await sleep(700); } // 창 제목이 실제로 바뀔 시간
   await v.click('#go');
   if (ANY) log('보간할 창을 골라 주세요');
-  // FB_PROC=프로그램 이름(예: GOM): 그 프로그램의 가장 큰 창에 영문 표시를 붙여 자동으로 고름
-  const runRT = (extra) => new Promise(ok => { const p = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'retitle.ps1'), '-proc', process.env.FB_PROC].concat(extra), { windowsHide: true }); let o = ''; p.stdout.on('data', d => o += d); p.on('exit', () => ok(o.trim())); });
-  if (ANY && process.env.FB_PROC) log('창 표시: ' + await runRT([]));
   await v.waitForFunction(() => { const x = document.getElementById('v'); return x && x.videoWidth > 0; }, null, { timeout: ANY ? 300000 : 30000 })
     .then(() => {
       log('보간 시작');
