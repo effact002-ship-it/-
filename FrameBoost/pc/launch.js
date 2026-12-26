@@ -116,6 +116,7 @@ const FULLSCREEN_JS = `(() => {
   await v.exposeFunction('__fbQuit', () => finish('Esc'));
   ctx.on('close', () => finish('창 닫힘'));
   await v.goto('http://localhost:' + PORT + '/');
+  await v.evaluate((g) => { try { localStorage.setItem('fbpc_pdb', g ? '1' : '0'); } catch (e) {} }, !!process.env.FB_GRAB); // 화면 저장 검수 때만 캔버스 내용 유지
   await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
   await v.evaluate(() => {
     const el = document.createElement('div');
@@ -193,6 +194,7 @@ const FULLSCREEN_JS = `(() => {
   if (process.env.FB_GRAB) {
     const gd = path.join(__dirname, 'grab'); fs.rmSync(gd, { recursive: true, force: true }); fs.mkdirSync(gd);
     await v.exposeFunction('__fbSave', (name, data) => { fs.writeFileSync(path.join(gd, name), Buffer.from(data.split(',')[1], 'base64')); });
+    await v.evaluate((n) => { window.__fbBurst = n; }, +(process.env.FB_BURST || 11));
     await v.evaluate((secs) => {
       let cv = null; const vid = document.getElementById('v');
       // 프레임에서는 복사만(가벼움), 압축/저장은 나중에 천천히(검수가 화면을 끊지 않게)
@@ -205,8 +207,8 @@ const FULLSCREEN_JS = `(() => {
         if (!cv) { cv = [...document.querySelectorAll('canvas')].find(c => c.width > 1000); if (!cv) { requestAnimationFrame(f); return; } }
         const t = performance.now() - t0; if (t > secs * 1000) return;
         const ms = String(Math.round(t)).padStart(6, '0');
-        if (burst > 0) { shot('b' + ms + '_out.jpg', cv); burst--; }
-        else if (Math.floor(t / 2000) !== lastB) { lastB = Math.floor(t / 2000); burst = 11; shot('b' + ms + '_out.jpg', cv); shot('b' + ms + '_src.jpg', vid); }
+        if (burst > 0) { shot('b' + ms + '_out.jpg', cv); shot('b' + ms + '_src.jpg', vid); burst--; }
+        else if (Math.floor(t / 2000) !== lastB) { lastB = Math.floor(t / 2000); burst = +(window.__fbBurst || 11); shot('b' + ms + '_out.jpg', cv); shot('b' + ms + '_src.jpg', vid); }
         else if (Math.floor(t / 166.7) !== lastS) { lastS = Math.floor(t / 166.7); shot('s' + ms + '_out.jpg', cv); shot('s' + ms + '_src.jpg', vid); }
         requestAnimationFrame(f);
       };
