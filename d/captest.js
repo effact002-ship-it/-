@@ -20,9 +20,17 @@ const log = s => fs.appendFileSync(out, s + '\n');
   await p.goto('http://localhost:' + process.env.PORT + '/');
   await p.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 30000 });
   await p.click('#go');
-  for (let i = 0; i < Math.ceil(SECS / 3); i++) {
-    await p.waitForTimeout(3000);
-    log('--- ' + (i + 1) * 3 + 's\n' + await p.evaluate(() => { const d = [...document.querySelectorAll('div')].reverse().find(e => (e.textContent || '').indexOf('화면 갱신') >= 0); return d ? d.textContent : '(정보 없음)'; }));
+  for (let i = 0; i < SECS; i++) {
+    await p.waitForTimeout(1000);
+    const r = await p.evaluate(() => {
+      const v = document.getElementById('v'); if (!v.videoWidth) return '영상 없음';
+      const c = document.createElement('canvas'); c.width = 96; c.height = 54; const g = c.getContext('2d'); g.drawImage(v, 0, 0, 96, 54);
+      const d = g.getImageData(0, 0, 96, 54).data; let s = 0; for (let k = 0; k < d.length; k += 4) s += d[k] + d[k + 1] + d[k + 2];
+      const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : 0;
+      const o = [...document.querySelectorAll('div')].reverse().find(e => (e.textContent || '').indexOf('화면 갱신') >= 0);
+      return '밝기 ' + (s / (96 * 54 * 3)).toFixed(1) + ' | 받은 프레임 ' + q + ' | 전체화면 ' + !!document.fullscreenElement + ' | ' + (o ? o.textContent.split('\n').slice(1, 3).join(' / ') : '-');
+    });
+    log((i + 1) + 's ' + r);
   }
   const grab = async (tag) => {
     const src = await p.evaluate(() => {
