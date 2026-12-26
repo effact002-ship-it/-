@@ -210,6 +210,9 @@ const FULLSCREEN_JS = `(() => {
   if (!ANY) { await player.bringToFront().catch(() => {}); await sleep(700); } // 창 제목이 실제로 바뀔 시간
   await v.click('#go');
   if (ANY) log('보간할 창을 골라 주세요');
+  // FB_PROC=프로그램 이름(예: GOM): 그 프로그램의 가장 큰 창에 영문 표시를 붙여 자동으로 고름
+  const runRT = (extra) => new Promise(ok => { const p = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'retitle.ps1'), '-proc', process.env.FB_PROC].concat(extra), { windowsHide: true }); let o = ''; p.stdout.on('data', d => o += d); p.on('exit', () => ok(o.trim())); });
+  if (ANY && process.env.FB_PROC) log('창 표시: ' + await runRT([]));
   await v.waitForFunction(() => { const x = document.getElementById('v'); return x && x.videoWidth > 0; }, null, { timeout: ANY ? 300000 : 30000 })
     .then(() => {
       log('보간 시작');
@@ -225,6 +228,7 @@ const FULLSCREEN_JS = `(() => {
       }
     }, () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
   await untagTitle();
+  if (ANY && process.env.FB_PROC) log('창 표시 원래대로: ' + await runRT(['-restore']));
   // 검수용 화면 저장(FB_GRAB=초): 보간 출력을 초당 6장 + 2초마다 연속 12프레임, 같은 순간의 캡처 원본도 함께
   if (process.env.FB_GRAB) {
     const gd = path.join(__dirname, 'grab'); fs.rmSync(gd, { recursive: true, force: true }); fs.mkdirSync(gd);
