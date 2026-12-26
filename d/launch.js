@@ -66,6 +66,10 @@ const FULLSCREEN_JS = `(() => {
   const tagTitle = () => cdp.send('Runtime.evaluate', { expression: 'window.__fbT = window.__fbT || document.title; document.title = "' + TAG + ' " + window.__fbT' }).catch(() => {});
   const untagTitle = () => cdp.send('Runtime.evaluate', { expression: 'if (window.__fbT) { document.title = window.__fbT; window.__fbT = null; }' }).catch(() => {});
   await tagTitle();
+  if (process.env.FB_SEEK) { // 검수용: 해당 초로 이동
+    const r = await cdp.send('Runtime.evaluate', { expression: '(() => { const v = document.querySelector("video"); v.currentTime = ' + (+process.env.FB_SEEK) + '; v.play(); return v.currentTime + "/" + v.duration; })()', userGesture: true, returnByValue: true }).catch(e => ({ result: { value: e.message } }));
+    log('이동: ' + (r.result && r.result.value));
+  }
   await sleep(1200);
 
   // 보간 화면
