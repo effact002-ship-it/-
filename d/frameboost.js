@@ -340,14 +340,19 @@
   // 신경망 모드 합성: 그림 쌍마다 t=0.5에서 구한 움직임(중간->A, 중간->B)을 시점 t에 맞게 비례로 늘이거나 줄여 쓴다
   var FS_NN = '#version 300 es\n' +
     'precision highp float;\n' +
-    'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D NF; uniform sampler2D NM;\n' +
+    'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D NF; uniform sampler2D NM; uniform sampler2D NF2; uniform sampler2D NM2;\n' +
+    'uniform float w2; uniform float sa2; uniform float sb2; uniform vec2 nsize2;\n' +
     'uniform float t; uniform vec2 nsize; uniform float sa; uniform float sb; uniform float pure;\n' +
     'uniform float still; uniform float snap; uniform float subp;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
-    '  vec4 f = texture(NF, uv); float m = 1.0 / (1.0 + exp(-texture(NM, uv).r));\n' +
-    '  vec3 a = texture(FA, uv + sa * f.xy / nsize).rgb;\n' +
-    '  vec3 b = texture(FB, uv + sb * f.zw / nsize).rgb;\n' +
+    '  vec4 f = texture(NF, uv); float lg = texture(NM, uv).r;\n' +
+    '  vec2 g0 = sa * f.xy / nsize, g1 = sb * f.zw / nsize;\n' +
+    // 두 계산 시점 사이: 움직임을 시점 거리로 섞어서(화면을 두 번 겹치지 않고) 이어지게 -> 시점이 바뀌는 순간 튀지 않음
+    '  if (w2 > 0.0) { vec4 h = texture(NF2, uv); g0 = mix(g0, sa2 * h.xy / nsize2, w2); g1 = mix(g1, sb2 * h.zw / nsize2, w2); lg = mix(lg, texture(NM2, uv).r, w2); f = mix(f, h, w2); }\n' +
+    '  float m = 1.0 / (1.0 + exp(-lg));\n' +
+    '  vec3 a = texture(FA, uv + g0).rgb;\n' +
+    '  vec3 b = texture(FB, uv + g1).rgb;\n' +
     '  float wa = mix((1.0 - t) * m, m, pure), wb = mix(t * (1.0 - m), 1.0 - m, pure);\n' +
     '  vec3 c = (a * wa + b * wb) / max(wa + wb, 1e-6);\n' +
     // 모양이 바뀐 곳(두 쪽이 크게 다르고 섞는 비율도 애매한 곳): 반투명 겹침 대신 중간에서 바로 넘어감
@@ -828,6 +833,7 @@
     }
     for (var q = jobs.length - 1; q >= 0; q--) if (jobs[q].set === setIdx) jobs.splice(q, 1);
     st.ad = [];
+    for (q = 0; q < pairs.length; q++) if (pairs[q].set === setIdx) pairs[q].pts = null;
     try {
       // 기본 작업(t=0.5)은 추가 시점 작업보다 앞에 둔다: 추가 작업은 남는 힘으로만
       var main = { set: setIdx, st: st, extra: -1, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, 0.5, st.nflow, st.nmask), t0: 0 };
@@ -866,6 +872,7 @@
     nnW = ns[0]; nnH = ns[1];
     jobs = [];
     for (var s2 = 0; s2 < sets.length; s2++) sets[s2].ad = [];
+    for (s2 = 0; s2 < pairs.length; s2++) pairs[s2].pts = null; // 고정해 둔 계산 결과(텍스처)가 바뀔 수 있음
     try { net.setSize(nnW, nnH); } catch (e) { netFail(e); return; }
     // 아직 계산이 안 끝난 구간은 새 크기로 다시 계산
     for (var i = 0; i < pairs.length; i++) {
@@ -1109,14 +1116,28 @@
       if (!p.counted) { p.counted = true; D.ok++; }
       gl.useProgram(P.nn);
       t = Math.max(0, Math.min(1, t));
-      // 가장 가까운 계산 시점(기본 0.5 또는 따로 계산해 둔 시점)을 고른다
-      var tk = 0.5, fl = st.nflow, mk = st.nmask, nw = st.nw, nh = st.nh, pure = 0;
-      if (st.ad && st.af) for (var ai = 0; ai < ANCHORS.length; ai++)
-        if (st.ad[ai] && Math.abs(ANCHORS[ai] - t) < Math.abs(tk - t)) { tk = ANCHORS[ai]; fl = st.af[ai]; mk = st.am[ai]; nw = st.aw; nh = st.ah; pure = 1; }
-      bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, fl); bind(3, mk);
+      // 계산 시점들(0.5 + 미리 끝난 추가 시점). 구간을 처음 그릴 때 정해 두고 그 구간 동안은 바꾸지 않음(중간에 바뀌면 튐)
+      if (!p.pts) {
+        p.pts = [{ tk: 0.5, fl: st.nflow, mk: st.nmask, nw: st.nw, nh: st.nh }];
+        if (st.ad && st.af) for (var ai = 0; ai < ANCHORS.length; ai++)
+          if (st.ad[ai]) p.pts.push({ tk: ANCHORS[ai], fl: st.af[ai], mk: st.am[ai], nw: st.aw, nh: st.ah });
+        p.pts.sort(function (x, y) { return x.tk - y.tk; });
+      }
+      var P1 = p.pts[0], P2 = null, w = 0, pure = p.pts.length > 1 ? 1 : 0;
+      for (var pi = 0; pi < p.pts.length; pi++) if (p.pts[pi].tk <= t) P1 = p.pts[pi];
+      for (pi = 0; pi < p.pts.length; pi++) if (p.pts[pi].tk > t) { P2 = p.pts[pi]; break; }
+      if (P1.tk > t) { P2 = null; } // 첫 시점보다 앞: 첫 시점 하나로
+      else if (P2) w = (t - P1.tk) / (P2.tk - P1.tk);
+      bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, P1.fl); bind(3, P1.mk);
+      bind(4, P2 ? P2.fl : P1.fl); bind(5, P2 ? P2.mk : P1.mk);
       gl.uniform1i(U(P.nn, 'FA'), 0); gl.uniform1i(U(P.nn, 'FB'), 1); gl.uniform1i(U(P.nn, 'NF'), 2); gl.uniform1i(U(P.nn, 'NM'), 3);
+      gl.uniform1i(U(P.nn, 'NF2'), 4); gl.uniform1i(U(P.nn, 'NM2'), 5);
       gl.uniform1f(U(P.nn, 't'), t);
+      var tk = P1.tk;
       gl.uniform1f(U(P.nn, 'sa'), pure ? t / tk : 2 * t); gl.uniform1f(U(P.nn, 'sb'), pure ? (1 - t) / (1 - tk) : 2 * (1 - t));
+      gl.uniform1f(U(P.nn, 'w2'), P2 ? w : 0);
+      if (P2) { gl.uniform1f(U(P.nn, 'sa2'), t / P2.tk); gl.uniform1f(U(P.nn, 'sb2'), (1 - t) / (1 - P2.tk)); gl.uniform2f(U(P.nn, 'nsize2'), P2.nw, P2.nh); }
+      var nw = P1.nw, nh = P1.nh;
       gl.uniform1f(U(P.nn, 'pure'), pure);
       gl.uniform1f(U(P.nn, 'still'), NN_STILL); gl.uniform1f(U(P.nn, 'snap'), NN_SNAP); gl.uniform1f(U(P.nn, 'subp'), NN_SUB);
       gl.uniform2f(U(P.nn, 'nsize'), nw, nh);
