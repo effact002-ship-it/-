@@ -793,8 +793,11 @@
       // 기본 작업(t=0.5)은 추가 시점 작업보다 앞에 둔다: 추가 작업은 남는 힘으로만
       var main = { set: setIdx, st: st, extra: -1, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, 0.5, st.nflow, st.nmask), t0: 0 };
       var at = jobs.length;
-      // 이미 계산 중인 작업(맨 앞)은 끊지 않는다: 중간 결과가 신경망 안에 남아 있음
-      for (q = jobs.length && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
+      // 추가 시점 작업이 계산 중이면 중단하고 처음부터 다시 하게 한다(기본 작업이 늦지 않게).
+      // 신경망 안 중간 결과는 버리고, 그림 칸도 다시 읽게 한다(읽던 중 끊겼을 수 있음)
+      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0) { jobs[0].job.i = 0; net.key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
+      // 기본 작업이 계산 중이면 그 뒤에
+      for (q = jobs.length && jobs[0].extra < 0 && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
       jobs.splice(at, 0, main);
       // 추가 시점(PC 등 여유 있는 GPU): 그 시점에서 신경망을 따로 돌려 비례 추정보다 정확하게
       if (ANCHORS.length) {
@@ -1692,7 +1695,7 @@
       var g = D.gaps.slice().sort(function (a, b) { return a - b; }), n = g.length;
       var r = { pairs: D.pairs, ok: D.ok, miss: D.miss, skip: D.skip, noset: D.noset, late: D.late, cut: D.cut, jobs: jobs.length,
         gapMed: n ? g[n >> 1] : 0, gap95: n ? g[Math.floor(n * 0.95)] : 0, gapMax: n ? g[n - 1] : 0,
-        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
+        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', anch: D.anch || 0, preempt: D.preempt || 0, pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
       D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
       return r;
     },

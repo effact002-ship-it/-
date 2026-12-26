@@ -46,6 +46,8 @@ const log = s => fs.appendFileSync(out, s + '\n');
     log('캡처' + tag + ': ' + (src.err || (src.label + ' ' + src.w + 'x' + src.h + ' 평균밝기 ' + src.bright)));
   };
   for (let k = 0; k < 3; k++) { await grab(k); await p.waitForTimeout(700); }
+  log('stats0');
+  log('stats ' + JSON.stringify(await p.evaluate(() => __FB._debug.stats())));
   log('DONE');
   await ctx.close(); process.exit(0);
 })().catch(e => { log('ERR ' + e.message); process.exit(1); });
