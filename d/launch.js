@@ -104,7 +104,7 @@ const FULLSCREEN_JS = `(() => {
     const gd = path.join(__dirname, 'grab'); fs.rmSync(gd, { recursive: true, force: true }); fs.mkdirSync(gd);
     await v.exposeFunction('__fbSave', (name, data) => { fs.writeFileSync(path.join(gd, name), Buffer.from(data.split(',')[1], 'base64')); });
     await v.evaluate((secs) => {
-      const cv = [...document.querySelectorAll('canvas')].find(c => c.width > 1000), vid = document.getElementById('v');
+      let cv = null; const vid = document.getElementById('v');
       // 프레임에서는 복사만(가벼움), 압축/저장은 나중에 천천히(검수가 화면을 끊지 않게)
       const W = 960, H = 540, q = [];
       const shot = (name, src) => { const c = document.createElement('canvas'); c.width = W; c.height = H; c.getContext('2d').drawImage(src, 0, 0, W, H); q.push([name, c]); };
@@ -112,6 +112,7 @@ const FULLSCREEN_JS = `(() => {
       pump();
       const t0 = performance.now(); let lastS = -1, burst = 0, lastB = -1;
       const f = () => {
+        if (!cv) { cv = [...document.querySelectorAll('canvas')].find(c => c.width > 1000); if (!cv) { requestAnimationFrame(f); return; } }
         const t = performance.now() - t0; if (t > secs * 1000) return;
         const ms = String(Math.round(t)).padStart(6, '0');
         if (burst > 0) { shot('b' + ms + '_out.jpg', cv); burst--; }
