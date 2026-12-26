@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var warmUntil = 0, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -799,12 +799,14 @@
       var at = jobs.length;
       // 추가 시점 작업이 계산 중이면 중단하고 처음부터 다시 하게 한다(기본 작업이 늦지 않게).
       // 신경망 안 중간 결과는 버리고, 그림 칸도 다시 읽게 한다(읽던 중 끊겼을 수 있음)
-      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0) { jobs[0].job.i = 0; net.key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
-      // 기본 작업이 계산 중이면 그 뒤에
-      for (q = jobs.length && jobs[0].extra < 0 && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
+      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; net.key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
+      // 계산 중인 작업(맨 앞, 중단하지 않은 것)은 끊지 않고 그 뒤에
+      for (q = jobs.length && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
       jobs.splice(at, 0, main);
       // 추가 시점(PC 등 여유 있는 GPU): 그 시점에서 신경망을 따로 돌려 비례 추정보다 정확하게
-      if (ANCHORS.length) {
+      // 그림 간격이 짧으면(초당 그림이 많은 장면) 한 번 계산으로 충분하고 GPU도 모자라므로 추가 계산은 하지 않는다
+      var gapMs = slots[b].disp - slots[a].disp;
+      if (ANCHORS.length && gapMs >= ANCH_MIN_GAP) {
         if (!st.af || st.aw !== nnW || st.ah !== nnH) {
           freeAnchors(st); st.af = []; st.am = [];
           for (q = 0; q < ANCHORS.length; q++) { st.af.push(newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR)); st.am.push(newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR)); }
