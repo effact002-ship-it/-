@@ -40,7 +40,7 @@ const srv = http.createServer((q, r) => {
     const t0 = performance.now(); for (let i = 0; i < 10; i++) run(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); const ms = (performance.now() - t0) / 10;
     // 결과를 화면에 그려서 PNG로
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
-    const bp = prog('#version 300 es\nprecision highp float; uniform sampler2D t; in vec2 uv; out vec4 o; void main(){ o = vec4(texture(t, vec2(uv.x, 1.0 - uv.y)).rgb, 1.0); }');
+    const bp = prog('#version 300 es\nprecision highp float; uniform sampler2D t; in vec2 uv; out vec4 o; void main(){ o = vec4(texture(t, uv).rgb, 1.0); }');
     gl.useProgram(bp); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, out); gl.uniform1i(gl.getUniformLocation(bp, 't'), 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
     return { ms, url: c.toDataURL('image/png'), W, H };
   }, MODE);
