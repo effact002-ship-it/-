@@ -876,7 +876,7 @@
   }
   /** 추가 시점용 신경망: ANCH_W가 기본보다 작으면 따로 하나 더 만든다(가중치는 같음) */
   function anchorNet() {
-    if (!(ANCH_W > 0) || ANCH_W >= allocNnW) return net;
+    if (!(ANCH_W > 0) || ANCH_W > allocNnW) return net; // 같은 크기여도 따로 둔다(기본 작업이 끼어들 때 추가 작업을 다시 시작하지 않아도 됨)
     var ns = FBRife.fitSize(ANCH_W, capW, capH);
     if (!netA) { var W = netWeights(); netA = FBRife.loadNet(gl, W.meta, W.w); netA.mode = net.mode; }
     if (!netA.size || netA.size[0] !== ns[0] || netA.size[1] !== ns[1]) {
