@@ -32,14 +32,15 @@ const srv = http.createServer((q, r) => {
     gl.attachShader(pr, sh(gl.VERTEX_SHADER, '#version 300 es\nvoid main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }'));
     gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, `#version 300 es
 precision highp float;
-uniform sampler2D A; uniform sampler2D B; uniform sampler2D FL; uniform sampler2D MK; uniform float t; uniform vec2 outSize; uniform vec2 netSize;
+uniform sampler2D A; uniform sampler2D B; uniform sampler2D FL; uniform sampler2D MK; uniform float t; uniform vec2 outSize; uniform vec2 netSize; uniform float pert;
 out vec4 o;
 void main(){
   vec2 uv = vec2(gl_FragCoord.x, outSize.y - gl_FragCoord.y) / outSize;
   vec4 f = texture(FL, uv); float m = 1.0 / (1.0 + exp(-texture(MK, uv).r));
   vec2 F0 = f.xy / netSize, F1 = f.zw / netSize;
-  vec3 a = texture(A, uv + 2.0 * t * F0).rgb, b = texture(B, uv + 2.0 * (1.0 - t) * F1).rgb;
-  float wa = (1.0 - t) * m, wb = t * (1.0 - m);
+  float sa = pert > 0.5 ? 1.0 : 2.0 * t, sb = pert > 0.5 ? 1.0 : 2.0 * (1.0 - t);
+  vec3 a = texture(A, uv + sa * F0).rgb, b = texture(B, uv + sb * F1).rgb;
+  float wa = pert > 0.5 ? m : (1.0 - t) * m, wb = pert > 0.5 ? 1.0 - m : t * (1.0 - m);
   o = vec4((a * wa + b * wb) / max(wa + wb, 1e-6), 1.0);
 }`));
     gl.linkProgram(pr);
@@ -51,7 +52,7 @@ void main(){
     const od = path.join(ROOT, 'out', TAG, sc); fs.mkdirSync(od, { recursive: true });
     for (let i = 0; i + 1 < draws.length; i++) {
       const A = draws[i], B = draws[i + 1], step = B - A, ks = [Math.round(step * 0.25), Math.round(step * 0.5), Math.round(step * 0.75)];
-      const r = await p.evaluate(async ([sc, A, B, step, ks]) => {
+      const r = await p.evaluate(async ([sc, A, B, step, ks, PERT]) => {
         const gl = __gl, net = __net, pr = __pr;
         const load = s => new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = s; });
         const pad = n => String(n).padStart(4, '0');
@@ -61,7 +62,7 @@ void main(){
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; };
         const ta = mk(await load(`/scenes/${sc}/truth_${pad(A)}.png`)), tb = mk(await load(`/scenes/${sc}/truth_${pad(B)}.png`));
         const t0 = performance.now();
-        net.load(0, ta, 960, 540, false); net.load(1, tb, 960, 540, false); const out = net.run(0.5);
+        const out = net.runAll(ta, tb, 0.5);
         const px = new Float32Array(4); const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out.flow, 0); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px); gl.deleteFramebuffer(fb);
         const ms = performance.now() - t0;
@@ -70,10 +71,14 @@ void main(){
         bind(0, ta, 'A'); bind(1, tb, 'B'); bind(2, out.flow, 'FL'); bind(3, out.mask, 'MK');
         gl.uniform2f(gl.getUniformLocation(pr, 'outSize'), 960, 540); gl.uniform2f(gl.getUniformLocation(pr, 'netSize'), net.size[0], net.size[1]);
         const imgs = [];
-        for (const k of ks) { gl.uniform1f(gl.getUniformLocation(pr, 't'), k / step); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png')); }
+        gl.uniform1f(gl.getUniformLocation(pr, 'pert'), PERT ? 1 : 0);
+        for (const k of ks) {
+          if (PERT) { const o2 = net.runAll(ta, tb, k / step); bind(2, o2.flow, 'FL'); bind(3, o2.mask, 'MK'); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, 960, 540); gl.useProgram(pr); }
+          gl.uniform1f(gl.getUniformLocation(pr, 't'), k / step); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png'));
+        }
         gl.deleteTexture(ta); gl.deleteTexture(tb);
         return { imgs, ms };
-      }, [sc, A, B, step, ks]);
+      }, [sc, A, B, step, ks, !!process.env.PERT]);
       times.push(r.ms);
       ks.forEach((k, j) => fs.writeFileSync(path.join(od, `${A}_${A + k}.png`), Buffer.from(r.imgs[j].split(',')[1], 'base64')));
     }

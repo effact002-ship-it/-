@@ -23,24 +23,25 @@
   <div>라프텔 같은 브라우저 영상을 신경망으로 보간해서 모니터 주사율로 보여 줍니다.</div>
   <ol>
     <li>함께 열린 라프텔 창에서 영상을 재생하세요(창은 최대화 권장, 최소화하면 캡처가 멈춰요).</li>
-    <li>아래 <b>보간할 창 선택</b>을 누르고, 라프텔 창을 골라 <b>공유</b>를 누르세요.</li>
+    <li>아래 <b>보간할 창 선택</b>을 누르고 <b>Chrome 탭</b>에서 라프텔 탭을 고른 뒤, <b>탭 오디오도 공유</b>를 켜고 <b>공유</b>를 누르세요.</li>
     <li>전체화면으로 보간 화면이 뜹니다. 화면을 누르면 메뉴, <b>Esc</b>로 전체화면 해제.</li>
   </ol>
   <button id="go" disabled>신경망 불러오는 중…</button>
   <div id="st"></div>
-  <p><small>소리는 라프텔 창에서 그대로 나옵니다. 화면은 보간 계산 때문에 약 0.1초 늦게 나와요.
-  라프텔 창을 보간 화면 뒤에 둔 채로 보세요.</small></p>
+  <p><small>보간 계산 때문에 화면이 조금 늦게 나오므로, 소리도 이 화면에서 같은 만큼 늦춰서 틀어요(라프텔 탭 소리는 꺼짐).
+  라프텔 창은 최소화하지 말고 보간 화면 뒤에 둔 채로 보세요.</small></p>
 </div>
 <div id="msg"></div>
-<video id="v" muted playsinline></video>
+<video id="v" playsinline></video>
 <script>
 (function () {
   var st = document.getElementById('st'), go = document.getElementById('go'), v = document.getElementById('v'), msg = document.getElementById('msg');
   var msgT = 0;
   function say(t) { msg.textContent = t; msg.style.display = 'block'; clearTimeout(msgT); msgT = setTimeout(function () { msg.style.display = 'none'; }, 4000); }
   var P = 'fbpc_';
-  // 엔진이 쓰는 앱 브리지 흉내(설정은 이 PC 브라우저에 저장). PC에서는 소리 지연을 기본으로 끈다(소리는 라프텔 창에서 나옴)
-  var DEF = { async: '0', smallv: '0', target: '240' };
+  // 엔진이 쓰는 앱 브리지 흉내(설정은 이 PC 브라우저에 저장).
+  // 소리는 캡처한 탭 소리를 여기서 화면만큼 늦춰 틀고, 원래 탭에서는 안 나게 한다(입모양 맞춤)
+  var DEF = { async: '1', smallv: '0', target: '240' };
   window.FBAndroid = {
     getPref: function (k) { var x = localStorage.getItem(P + k); return x === null ? (DEF[k] || '') : x; },
     setPref: function (k, val) { localStorage.setItem(P + k, val); },
@@ -64,14 +65,20 @@
   go.onclick = async function () {
     try {
       var stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 60, max: 60 }, cursor: 'never', displaySurface: 'window' },
-        audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'include'
+        video: { frameRate: { ideal: 60, max: 60 }, cursor: 'never', displaySurface: 'browser' },
+        audio: { suppressLocalAudioPlayback: true, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        selfBrowserSurface: 'exclude', surfaceSwitching: 'include', systemAudio: 'exclude'
       });
+      var hasAudio = stream.getAudioTracks().length > 0;
+      v.muted = !hasAudio;
       var tr = stream.getVideoTracks()[0];
       v.srcObject = stream; v.style.display = 'block';
       await v.play();
       st.textContent = '캡처 중: ' + (tr.label || '');
-      tr.onended = function () { try { __FB.stop(); } catch (e) {} v.style.display = 'none'; st.textContent = '캡처가 끝났어요.'; if (document.fullscreenElement) document.exitFullscreen(); };
+      document.documentElement.style.overflow = 'hidden'; document.getElementById('ui').style.display = 'none';
+      if (!hasAudio) say('소리는 원래 창에서 나와요(탭 공유에서 "탭 오디오 공유"를 켜면 화면과 입모양이 맞아요).');
+      tr.onended = function () { try { __FB.stop(); } catch (e) {} v.style.display = 'none';
+        document.documentElement.style.overflow = ''; document.getElementById('ui').style.display = ''; st.textContent = '캡처가 끝났어요.'; if (document.fullscreenElement) document.exitFullscreen(); };
       try { await document.documentElement.requestFullscreen(); } catch (e) {}
       setTimeout(function () {
         __FB.start();

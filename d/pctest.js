@@ -21,7 +21,7 @@ try { fs.unlinkSync(path.join(__dirname, 'osd.txt')); } catch (e) {}
   });
   const p = ctx.pages()[0] || await ctx.newPage();
   p.on('pageerror', e => console.log('PAGEERROR', e.message));
-  p.on('console', m => { if ((m.type() === 'error' || m.type() === 'warning') && m.text().indexOf('performance warning') < 0) console.log('CONSOLE', m.text()); });
+  p.on('console', m => { if (m.text().indexOf('performance warning') < 0) console.log('CONSOLE', m.text()); });
   await p.goto('http://localhost:' + process.env.PORT + '/');
   // 시험 영상은 별도 창(라프텔 창 역할)
   await p.evaluate(() => { window.open('http://localhost:8767/', 'fbtest', 'popup,left=0,top=0,width=960,height=560'); });
