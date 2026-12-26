@@ -73,7 +73,7 @@ void main(){
         const imgs = [];
         gl.uniform1f(gl.getUniformLocation(pr, 'pert'), PERT ? 1 : 0);
         for (const k of ks) {
-          if (PERT) { const o2 = net.runAll(ta, tb, k / step); bind(2, o2.flow, 'FL'); bind(3, o2.mask, 'MK'); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, 960, 540); gl.useProgram(pr); }
+          if (PERT) { const o2 = net.runAll(ta, tb, k / step); gl.useProgram(pr); bind(0, ta, 'A'); bind(1, tb, 'B'); bind(2, o2.flow, 'FL'); bind(3, o2.mask, 'MK'); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, 960, 540); gl.useProgram(pr); }
           gl.uniform1f(gl.getUniformLocation(pr, 't'), k / step); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png'));
         }
         gl.deleteTexture(ta); gl.deleteTexture(tb);
