@@ -86,6 +86,11 @@ const FULLSCREEN_JS = `(() => {
   await v.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 60000 });
   await v.click('#go');
   log('보간 시작');
+  // 상태 기록(10초마다): 문제 생겼을 때 launch.log로 확인
+  setInterval(async () => {
+    const st = await v.evaluate(() => { try { return JSON.stringify(__FB._debug.stats()); } catch (e) { return String(e); } }).catch(() => null);
+    if (st) log('상태 ' + st);
+  }, 10000);
   // 라프텔 창이 닫히면 같이 끝
   laf.on('disconnected', () => finish('라프텔 크롬 종료'));
 })().catch(e => { log('오류: ' + e.message); process.exit(1); });
