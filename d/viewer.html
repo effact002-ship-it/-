@@ -79,7 +79,15 @@
       document.documentElement.style.overflow = 'hidden'; document.getElementById('ui').style.display = 'none';
       tr.onended = function () { try { __FB.stop(); } catch (e) {} v.style.display = 'none';
         document.documentElement.style.overflow = ''; document.getElementById('ui').style.display = ''; st.textContent = '캡처가 끝났어요.'; if (document.fullscreenElement) document.exitFullscreen(); };
-      try { await document.documentElement.requestFullscreen(); } catch (e) {}
+      // 창 선택 뒤에는 클릭 권한이 사라져 전체화면이 안 될 수 있다: 그때는 화면을 한 번 누르거나 F 키
+      try { await document.documentElement.requestFullscreen(); } catch (e) {
+        say('화면을 한 번 누르거나 F 키를 누르면 전체화면이 돼요');
+      }
+      var fs = function (e) {
+        if (document.fullscreenElement || (e.type === 'keydown' && e.key !== 'f' && e.key !== 'F')) return;
+        document.documentElement.requestFullscreen().catch(function () {});
+      };
+      document.addEventListener('pointerdown', fs, true); document.addEventListener('keydown', fs, true);
       setTimeout(function () {
         __FB.start();
         setTimeout(function () {

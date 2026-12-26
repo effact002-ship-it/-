@@ -12,7 +12,7 @@ const log = s => fs.appendFileSync(out, s + '\n');
   const ctx = await pw.chromium.launchPersistentContext(path.join(__dirname, '.capprof'), {
     headless: false, executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', viewport: null,
     ignoreDefaultArgs: ['--mute-audio'],
-    args: ['--auto-select-desktop-capture-source=' + TITLE, '--window-size=1280,760', '--window-position=60,60']
+    args: ['--auto-select-desktop-capture-source=' + TITLE, '--start-fullscreen']
   });
   const p = ctx.pages()[0] || await ctx.newPage();
   p.on('pageerror', e => log('PAGEERROR ' + e.message));
