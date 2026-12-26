@@ -241,6 +241,14 @@ const FULLSCREEN_JS = `(() => {
     const st = await v.evaluate(() => { try { const r = JSON.stringify(__FB._debug.stats()) + ' 긴작업' + JSON.stringify(window.__lt) + ' 큰간격' + JSON.stringify(window.__gp); window.__lt = []; window.__gp = []; return r; } catch (e) { return String(e); } }).catch(() => null);
     if (st) log('상태 ' + st);
   }, 10000);
+  // 보간 중에는 라프텔을 계속 전체화면으로(클릭/키가 라프텔로 가면서 전체화면이 풀릴 수 있음)
+  if (!ANY) setInterval(async () => {
+    const r = await cdp.send('Runtime.evaluate', { expression: '!!document.fullscreenElement || !document.querySelector("video")', returnByValue: true }).catch(() => null);
+    if (r && r.result && r.result.value === false) {
+      const f = await cdp.send('Runtime.evaluate', { expression: FULLSCREEN_JS, userGesture: true, returnByValue: true }).catch(() => null);
+      log('라프텔 전체화면 다시: ' + (f && f.result && f.result.value));
+    }
+  }, 1500);
   // 라프텔 창이 닫히면 같이 끝
   if (!ANY) laf.on('disconnected', () => finish('라프텔 크롬 종료'));
 })().catch(e => { log('오류: ' + e.message); process.exit(1); });
