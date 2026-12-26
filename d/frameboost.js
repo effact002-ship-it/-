@@ -115,6 +115,7 @@
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
     KEEP_ORIG = getPref('orig') !== '0';
+    ENH = getPref('enh'); if (ENH_MODES.indexOf(ENH) < 0) ENH = 'off';
     ANCH_MIN_GAP = parseFloat(getPref('anchgap')) || 70; // 이 간격(ms)보다 짧은 그림 쌍은 추가 시점 안 함
     ANCH_W = parseInt(getPref('anchw'), 10) || 0; // 추가 시점용 신경망 가로 크기(0이면 기본 신경망 사용)
     BASE_MS = parseFloat(getPref('base')) || 0; // 원본 프레임 간격(ms) 맞춤, 0이면 끔(휴대폰: 영상 시각이 정확해서 필요 없음)
@@ -454,9 +455,78 @@
     capW = capH = 0;
   }
 
+  // ---------------------------------------------------------------- 화질 개선(새 그림이 들어올 때 한 번)
+  // a4k-*: Anime4K 복원 신경망(MIT, bloc97) - 압축 번짐/얼룩 제거(애니용). cas: 가벼운 선명화(실사용, AMD CAS 방식)
+  var ENH_MODES = ['off', 'a4k-m', 'a4k-soft', 'a4k-s', 'cas'];
+  var ENH_NAMES = { off: '끔', 'a4k-m': '애니 복원', 'a4k-soft': '애니 복원(부드럽게)', 'a4k-s': '애니 복원(가볍게)', cas: '선명화(실사)' };
+  var ENH = 'off', enh = null, enhBtn = null;
+  var FS_CAS = '#version 300 es\n' +
+    'precision highp float;\n' +
+    'uniform sampler2D MAIN; uniform vec2 pt; uniform float sharp;\n' +
+    'in vec2 uv; out vec4 fragColor;\n' +
+    'vec3 T(float x, float y){ return texture(MAIN, uv + vec2(x, y) * pt).rgb; }\n' +
+    'void main(){\n' +
+    '  vec3 a = T(-1.,1.), b = T(0.,1.), c = T(1.,1.), d = T(-1.,0.), e = T(0.,0.), f = T(1.,0.), g = T(-1.,-1.), h = T(0.,-1.), i = T(1.,-1.);\n' +
+    '  vec3 mn = min(min(min(d, e), min(f, b)), h); mn += min(mn, min(min(a, c), min(g, i)));\n' +
+    '  vec3 mx = max(max(max(d, e), max(f, b)), h); mx += max(mx, max(max(a, c), max(g, i)));\n' +
+    '  vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, 1e-4), 0.0, 1.0));\n' +
+    '  vec3 w = amp * (-1.0 / mix(8.0, 5.0, sharp));\n' +
+    '  vec3 o = (b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w);\n' +
+    '  fragColor = vec4(clamp(o, 0.0, 1.0), 1.0);\n' +
+    '}\n';
+  function enhInit() {
+    enhFree();
+    if (ENH === 'off' || !capW || !gl) return;
+    try {
+      var key = { 'a4k-m': 'M', 'a4k-soft': 'SoftM', 'a4k-s': 'S' }[ENH], passes;
+      if (ENH === 'cas') passes = [{ binds: ['MAIN'], save: 'MAIN', src: FS_CAS }];
+      else {
+        if (!window.FBA4K || !window.FBA4K[key]) throw new Error('복원 신경망 파일이 없어요');
+        passes = window.FBA4K[key];
+      }
+      var e = { passes: [], tex: {}, fbo: gl.createFramebuffer(), out: newTex(1, gl.RGBA8, capW, capH, gl.LINEAR), ms: 0 };
+      for (var i = 0; i < passes.length; i++) {
+        var ps = passes[i];
+        if (ps.save !== 'MAIN' && !e.tex[ps.save]) e.tex[ps.save] = newTex(1, gl.RGBA16F, capW, capH, gl.NEAREST);
+        e.passes.push({ p: prog(ps.src), binds: ps.binds, save: ps.save });
+      }
+      enh = e;
+    } catch (err) { enh = null; toast('화질 개선을 쓸 수 없어요: ' + (err.message || err)); }
+  }
+  function enhFree() {
+    if (!enh) return;
+    for (var k in enh.tex) gl.deleteTexture(enh.tex[k]);
+    for (var i = 0; i < enh.passes.length; i++) gl.deleteProgram(enh.passes[i].p);
+    gl.deleteTexture(enh.out); gl.deleteFramebuffer(enh.fbo);
+    enh = null;
+  }
+  /** 칸 s의 그림을 개선해서 바꿔 넣는다(결과 텍스처와 맞바꿈: 복사 없음) */
+  function enhance(s) {
+    if (!enh) return;
+    var sl = slots[s], src = sl.tex, i, j;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, enh.fbo);
+    gl.viewport(0, 0, capW, capH);
+    for (i = 0; i < enh.passes.length; i++) {
+      var P0 = enh.passes[i];
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, P0.save === 'MAIN' ? enh.out : enh.tex[P0.save], 0);
+      gl.useProgram(P0.p);
+      for (j = 0; j < P0.binds.length; j++) {
+        bind(j, P0.binds[j] === 'MAIN' ? src : enh.tex[P0.binds[j]]);
+        gl.uniform1i(U(P0.p, P0.binds[j]), j);
+      }
+      gl.uniform2f(U(P0.p, 'pt'), 1 / capW, 1 / capH);
+      gl.uniform1f(U(P0.p, 'sharp'), 0.6);
+      draw();
+    }
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+    sl.tex = enh.out; enh.out = src;
+    D.enh = (D.enh || 0) + 1;
+  }
+
   // ---------------------------------------------------------------- 작업용 텍스처
 
   function freeTextures() {
+    enhFree();
     if (!capW) return;
     var i;
     for (i = 0; i < slots.length; i++) {
@@ -522,6 +592,7 @@
       });
     }
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    enhInit();
     lumaFbo = newFbo(slots[0].luma);
     for (i = 0; i < LEVELS.length; i++) {
       lvW[i] = Math.max(1, lumaW >> LEVELS[i].lod);
@@ -712,6 +783,7 @@
     return baseCur;
   }
   function onDistinct(b) {
+    enhance(b);
     srcCount++;
     dirty = true;
     var a = lastDistinct;
@@ -1376,6 +1448,8 @@
     row2.appendChild(fitBtn);
     osdBtn = btn('', function () { osdOn = !osdOn; setPref('osd', osdOn ? '1' : '0'); updateOsd(); });
     row2.appendChild(osdBtn);
+    enhBtn = btn('', function () { ENH = ENH_MODES[(ENH_MODES.indexOf(ENH) + 1) % ENH_MODES.length]; setPref('enh', ENH); enhInit(); });
+    row2.appendChild(enhBtn);
     row2.appendChild(btn('나가기', function () { FB.stop(); }));
     panel.appendChild(row2);
     document.documentElement.appendChild(panel);
@@ -1403,6 +1477,7 @@
     videoBtn.textContent = smallVideo ? '원본 영상: 작게' : '원본 영상: 그대로';
     fitBtn.textContent = fillMode ? '화면: 채우기' : '화면: 맞춤';
     osdBtn.textContent = osdOn ? '정보 ON' : '정보 OFF';
+    if (enhBtn) enhBtn.textContent = '화질: ' + ENH_NAMES[ENH];
   }
 
   function updateSeek() {
@@ -1821,7 +1896,7 @@
       var g = D.gaps.slice().sort(function (a, b) { return a - b; }), n = g.length;
       var r = { pairs: D.pairs, ok: D.ok, miss: D.miss, skip: D.skip, noset: D.noset, late: D.late, cut: D.cut, jobs: jobs.length,
         gapMed: n ? g[n >> 1] : 0, gap95: n ? g[Math.floor(n * 0.95)] : 0, gapMax: n ? g[n - 1] : 0,
-        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', anch: D.anch || 0, alv: anchLevel, preempt: D.preempt || 0, cap: batchCap, slow: D.slow || 0, pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
+        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', anch: D.anch || 0, alv: anchLevel, enh: (enh ? ENH : 'off') + ':' + (D.enh || 0), preempt: D.preempt || 0, cap: batchCap, slow: D.slow || 0, pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
       D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
       return r;
     },
