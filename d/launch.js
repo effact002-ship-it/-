@@ -205,8 +205,8 @@ const FULLSCREEN_JS = `(() => {
         if (!cv) { cv = [...document.querySelectorAll('canvas')].find(c => c.width > 1000); if (!cv) { requestAnimationFrame(f); return; } }
         const t = performance.now() - t0; if (t > secs * 1000) return;
         const ms = String(Math.round(t)).padStart(6, '0');
-        if (burst > 0) { shot('b' + ms + '_out.jpg', cv); burst--; }
-        else if (Math.floor(t / 2000) !== lastB) { lastB = Math.floor(t / 2000); burst = 11; shot('b' + ms + '_out.jpg', cv); shot('b' + ms + '_src.jpg', vid); }
+        if (burst > 0) { shot('b' + ms + '_out.jpg', cv); shot('b' + ms + '_src.jpg', vid); burst--; }
+        else if (Math.floor(t / 2000) !== lastB) { lastB = Math.floor(t / 2000); burst = +(window.__fbBurst || 11); shot('b' + ms + '_out.jpg', cv); shot('b' + ms + '_src.jpg', vid); }
         else if (Math.floor(t / 166.7) !== lastS) { lastS = Math.floor(t / 166.7); shot('s' + ms + '_out.jpg', cv); shot('s' + ms + '_src.jpg', vid); }
         requestAnimationFrame(f);
       };
