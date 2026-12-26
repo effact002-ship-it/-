@@ -44,8 +44,16 @@
   window.FBAndroid = {
     getPref: function (k) { var x = localStorage.getItem(P + k); return x === null ? (DEF[k] || '') : x; },
     setPref: function (k, val) { localStorage.setItem(P + k, val); },
-    toast: say, onMode: function () {}, setRefresh: function () {}
+    toast: say, onMode: function () {}, setRefresh: function () {},
+    getHz: function () { return hz; }
   };
+  // 모니터 주사율: 화면 갱신 간격의 중앙값(가장 짧은 간격으로 추정하면 흔들림 때문에 높게 나옴)
+  var hz = 0, iv = [], lastT = 0;
+  (function tick(t) {
+    if (lastT) iv.push(t - lastT); lastT = t;
+    if (iv.length >= 90) { iv.sort(function (a, b) { return a - b; }); hz = 1000 / iv[iv.length >> 1]; iv = []; }
+    requestAnimationFrame(tick);
+  })(0);
   Promise.all([fetch('rife416l.json').then(function (r) { return r.text(); }), fetch('rife416l.bin').then(function (r) { return r.arrayBuffer(); })])
     .then(function (a) {
       window.__FBW = { meta: a[0], w: new Uint16Array(a[1]) };

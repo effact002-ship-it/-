@@ -18,6 +18,7 @@ const log = s => fs.appendFileSync(out, s + '\n');
   p.on('pageerror', e => log('PAGEERROR ' + e.message));
   p.on('console', m => { if (m.type() === 'error' && m.text().indexOf('404') < 0) log('CONSOLE ' + m.text()); });
   await p.goto('http://localhost:' + process.env.PORT + '/');
+  await p.evaluate(() => localStorage.removeItem('fbpc_autolv'));
   await p.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 30000 });
   await p.click('#go');
   for (let i = 0; i < SECS; i++) {
