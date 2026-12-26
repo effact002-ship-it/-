@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -114,6 +114,7 @@
     NN_STILL = parseFloat(getPref('still')); if (!(NN_STILL >= 0)) NN_STILL = 0.35;
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
+    KEEP_ORIG = getPref('orig') !== '0';
     NN_SUB = parseFloat(getPref('subp')) || 0; // 자막 보호 영역(화면 아래에서부터 비율, 0이면 끔)
     NN_INFLIGHT = Math.max(1, Math.min(3, parseInt(getPref('inflight'), 10) || 1));
     BATCH_DOWN = parseFloat(getPref('bdown')) || 0.5; // GPU가 밀릴 때 프레임당 계산량을 얼마나 줄일지(PC는 덜 줄임)
@@ -423,7 +424,7 @@
   function initGl() {
     // desynchronized(저지연 화면 직접 출력): 휴대폰에서는 지연이 줄지만, PC(Windows)에서는 안 그린 프레임이 검게 나와 깜빡임 -> PC는 끔
     var desync = getPref('desync') !== '0';
-    gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, desynchronized: desync, preserveDrawingBuffer: !desync });
+    gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, desynchronized: desync });
     if (!gl) throw new Error('이 브라우저에서 WebGL2를 쓸 수 없어요');
     if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) {
       throw new Error('GPU가 필요한 기능(half float 렌더링)을 지원하지 않아요');
@@ -1094,6 +1095,9 @@
     if (now >= p.end) { blit(p.b); return; }
     if (!interpOn || p.set < 0) { blit(p.a); return; } // 보간 OFF / 장면 전환: 원래 타이밍대로
     var t = (now - p.start) / (p.end - p.start);
+    // 원본 그림 보장: 구간이 시작된 뒤 첫 화면 갱신(한 프레임 안)은 보간하지 않고 원본 그대로 보여 준다.
+    // (화면 갱신 시각이 원본 시각과 딱 맞지 않아도 원본이 매번 한 번은 그대로 나오게)
+    if (KEEP_ORIG && now - p.start < (minFrameMs < 1e8 ? minFrameMs : 16.7)) { blit(p.a); return; }
     var st = sets[p.set];
     if (net && st.nflow && !st.nn) {
       // 신경망 계산이 제때 못 끝남: 깨지는 기본 엔진 대신 원본 그림
