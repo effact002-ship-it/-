@@ -77,6 +77,17 @@
   (door 46.8 effect 24.6 enter 29.5 face 35.9 pan 35.3 walk 29.2)
 - 투영 변형: 시점 16개, 점 크기 3, 역추적 보정 혼합, 가려짐 가중 강화, lambda 낮춤 -> 모두 같거나 나쁨
 
+## PC판 (pc/, 2026-12-26~)
+- 라프텔은 사용자 바로가기 "크롬 (애니 보간용)"(프로필 ChromeAnimeSmooth, --disable-gpu, HardwareSecureDecryption 끔)으로 재생 -> 창 캡처가 검게 안 나옴(Lossless Scaling과 같은 방식).
+  그 크롬은 GPU가 꺼져 있어 보간은 별도 크롬(pc/start.cmd, 프로필 FrameBoostViewer, --app)에서 getDisplayMedia 창 캡처로.
+- 함정: 보간 화면이 라프텔 창을 완전히 덮으면 크롬이 가려진 창 그리기를 멈춤 -> 캡처 멈춤/검정 -> 엔진이 "DRM" 안내를 띄움.
+  라프텔 크롬에 --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling 필요(바로가기에 추가함, 원본 백업 C:\Users\1\fbbench\shortcut_backup.lnk).
+  시험할 때 --start-fullscreen은 1920x1023이라 덜 덮여서 문제가 안 드러남 -> KIOSK=1 node captest.js 로 확인.
+- 함정: 그림 바뀜을 썸네일 평균 차이로만 보면 입/눈만 움직이는 장면을 같은 그림으로 처리해 멈춰 보임 -> 크게 바뀐 칸 수(LOCAL_DIFF/LOCAL_CELLS)도 봄. 실제 영상 잡음 확인은 pc/probe.js.
+- PC 기본: anch=0.25,0.75(쌍마다 0.5 + 두 시점 추가 계산, 남는 힘으로만; 기본 작업이 오면 추가 작업은 중단 후 재시작), autolv=high(960).
+  1080p 시험 장면(SCALE=2 python gen.py -> scenes_hd): 960 36.60 / 1440 36.72 / 1920 36.80 / 960+3시점 36.88. 큰 모델(4.22/4.25/4.26)은 애니에서 더 낮음.
+- 캡처에 마우스 커서가 같이 찍힘(크롬 창 캡처는 cursor:'never' 무시). 지연 약 0.3초, 소리는 라프텔에서 바로 나옴.
+
 ## 남은 과제
 - 회전하는 팔/손(walk: 팔이 크게 회전하면 블록 매칭 실패, 조각남), 빛줄기 이펙트(effect: 가는 선이 거의 자기 방향으로 이동해 매칭이 모호), 윤곽선 주변 얼룩.
 - 실제 애니 영상(압축 잡음)에서 안전장치 제거가 괜찮은지 태블릿 실사용 확인 필요.
