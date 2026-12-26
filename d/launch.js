@@ -193,6 +193,7 @@ const FULLSCREEN_JS = `(() => {
   if (process.env.FB_GRAB) {
     const gd = path.join(__dirname, 'grab'); fs.rmSync(gd, { recursive: true, force: true }); fs.mkdirSync(gd);
     await v.exposeFunction('__fbSave', (name, data) => { fs.writeFileSync(path.join(gd, name), Buffer.from(data.split(',')[1], 'base64')); });
+    await v.evaluate((n) => { window.__fbBurst = n; }, +(process.env.FB_BURST || 11));
     await v.evaluate((secs) => {
       let cv = null; const vid = document.getElementById('v');
       // 프레임에서는 복사만(가벼움), 압축/저장은 나중에 천천히(검수가 화면을 끊지 않게)
