@@ -1,0 +1,91 @@
+// FrameBoost PC 자동 실행: node launch.js
+//  1) 라프텔 크롬("크롬 (애니 보간용)", 원격 조작 포트 9333)을 찾거나 켠다
+//  2) 재생 화면(laftel.net/player)이 열리면 영상을 전체화면으로 만들고 재생
+//  3) GPU를 켠 보간 화면을 전체화면으로 띄우고 라프텔 창을 제목으로 자동 선택해 캡처
+//  보간 화면에서 Esc: 보간 끝내기(라프텔은 전체화면만 풀고 그대로 둠)
+let pw; try { pw = require('playwright-core'); } catch (e) { pw = require('playwright'); }
+const fs = require('fs'), path = require('path'), http = require('http'), { spawn } = require('child_process');
+const CDP = 'http://127.0.0.1:9333', PORT = process.env.PORT || '8765';
+const CHROME = ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe')].find(f => fs.existsSync(f));
+const LAF_ARGS = ['--user-data-dir=' + path.join(process.env.LOCALAPPDATA || '', 'ChromeAnimeSmooth'), '--no-first-run', '--disable-gpu', '--disable-gpu-compositing',
+  '--disable-features=HardwareSecureDecryption,HardwareSecureDecryptionExperiment,HardwareSecureDecryptionFallback,MediaFoundationClearPlayback',
+  '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
+  '--remote-debugging-port=9333', '--remote-debugging-address=127.0.0.1'];
+const LOG = path.join(__dirname, 'launch.log');
+const log = s => { const l = new Date().toTimeString().slice(0, 8) + ' ' + s; console.log(l); fs.appendFileSync(LOG, l + '\n'); };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const up = () => new Promise(ok => http.get(CDP + '/json/version', r => { r.resume(); ok(r.statusCode === 200); }).on('error', () => ok(false)));
+
+// 플레이어 상자 찾기: 영상과 크기가 거의 같은 가장 바깥 부모(자막/조작 버튼이 함께 들어 있음)
+const FULLSCREEN_JS = `(() => {
+  const vs = [...document.querySelectorAll('video')].sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight);
+  const v = vs[0]; if (!v) return 'no-video';
+  if (document.fullscreenElement) { if (v.paused) v.play().catch(() => {}); return 'already'; }
+  const vr = v.getBoundingClientRect(); let e = v, best = v;
+  for (let k = 0; k < 8 && e.parentElement && e.parentElement !== document.body; k++) {
+    e = e.parentElement; const r = e.getBoundingClientRect();
+    if (r.width <= vr.width * 1.1 + 8 && r.height <= vr.height * 1.4 + 8) best = e; else break;
+  }
+  best.requestFullscreen().catch(() => {});
+  if (v.paused) v.play().catch(() => {});
+  return 'ok';
+})()`;
+
+(async () => {
+  fs.writeFileSync(LOG, '');
+  process.env.PORT = PORT;
+  try { require('./server.js'); } catch (e) { log('서버: ' + e.message); }
+  if (!(await up())) {
+    log('라프텔 크롬 켜는 중');
+    spawn(CHROME, LAF_ARGS.concat(['https://laftel.net']), { detached: true, stdio: 'ignore' }).unref();
+    for (let i = 0; i < 30 && !(await up()); i++) await sleep(500);
+  }
+  if (!(await up())) {
+    log('라프텔 크롬에 연결할 수 없어요. 이미 켜진 "크롬 (애니 보간용)"을 닫고 다시 실행해 주세요(원격 조작 포트가 없는 상태로 켜져 있음).');
+    return;
+  }
+  const laf = await pw.chromium.connectOverCDP(CDP);
+  const findPlayer = () => { for (const c of laf.contexts()) for (const p of c.pages()) if (/laftel\.net\/player\//.test(p.url())) return p; return null; };
+  let player = findPlayer();
+  if (!player) log('라프텔에서 볼 애니를 재생해 주세요(재생 화면이 열리면 자동으로 시작해요)');
+  while (!(player = findPlayer())) await sleep(1000);
+  log('재생 화면: ' + player.url());
+  const cdp = await player.context().newCDPSession(player);
+  // 영상이 실제로 나올 때까지 기다린 뒤 전체화면
+  for (let i = 0; i < 60; i++) {
+    const r = await cdp.send('Runtime.evaluate', { expression: '(() => { const v = document.querySelector("video"); return v ? v.readyState : -1; })()', returnByValue: true }).catch(() => null);
+    if (r && r.result && r.result.value >= 2) break;
+    await sleep(500);
+  }
+  await player.bringToFront().catch(() => {});
+  const fsr = await cdp.send('Runtime.evaluate', { expression: FULLSCREEN_JS, userGesture: true, returnByValue: true }).catch(e => ({ result: { value: e.message } }));
+  log('라프텔 전체화면: ' + (fsr.result && fsr.result.value));
+  await sleep(1200);
+
+  // 보간 화면
+  const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
+    headless: false, executablePath: CHROME, viewport: null,
+    ignoreDefaultArgs: ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
+    args: ['--auto-select-desktop-capture-source=라프텔', '--kiosk', '--no-first-run',
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows']
+  });
+  const v = ctx.pages()[0] || await ctx.newPage();
+  let closing = false;
+  const finish = async (why) => {
+    if (closing) return; closing = true;
+    log('보간 끝: ' + why);
+    await cdp.send('Runtime.evaluate', { expression: 'document.fullscreenElement && document.exitFullscreen()', userGesture: true }).catch(() => {});
+    await ctx.close().catch(() => {});
+    process.exit(0);
+  };
+  await v.exposeFunction('__fbQuit', () => finish('Esc'));
+  ctx.on('close', () => finish('창 닫힘'));
+  await v.goto('http://localhost:' + PORT + '/');
+  await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
+  await v.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 60000 });
+  await v.click('#go');
+  log('보간 시작');
+  // 라프텔 창이 닫히면 같이 끝
+  laf.on('disconnected', () => finish('라프텔 크롬 종료'));
+})().catch(e => { log('오류: ' + e.message); process.exit(1); });
