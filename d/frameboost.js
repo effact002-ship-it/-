@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var BASE_MS = 0, KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -115,6 +115,7 @@
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
     KEEP_ORIG = getPref('orig') !== '0';
+    BASE_MS = parseFloat(getPref('base')) || 0; // 원본 프레임 간격(ms) 맞춤, 0이면 끔(휴대폰: 영상 시각이 정확해서 필요 없음)
     NN_SUB = parseFloat(getPref('subp')) || 0; // 자막 보호 영역(화면 아래에서부터 비율, 0이면 끔)
     NN_INFLIGHT = Math.max(1, Math.min(3, parseInt(getPref('inflight'), 10) || 1));
     BATCH_DOWN = parseFloat(getPref('bdown')) || 0.5; // GPU가 밀릴 때 프레임당 계산량을 얼마나 줄일지(PC는 덜 줄임)
@@ -654,6 +655,7 @@
     sl.state = 'pending';
     sl.media = media;
     sl.disp = disp;
+    sl.vdisp = 0;
     sl.serial = ++serial;
     pending.push(s);
   }
@@ -698,6 +700,16 @@
     lastDistinct = b;
     if (a < 0) return;
     var A = slots[a], B = slots[b];
+    // 캡처 시각 흔들림 보정(PC 창 캡처는 그림이 도착하는 시각이 ±10ms 흔들려 움직임 속도가 들쭉날쭉 -> 끊겨 보임).
+    // 원본 프레임 간격(BASE_MS, 24fps)의 배수에 가까우면 그 배수로 맞추고, 실제 시각과 너무 벌어지면 다시 실제 시각으로
+    B.vdisp = B.disp;
+    if (BASE_MS > 0) {
+      var av = A.vdisp || A.disp, gap = B.disp - av, k = Math.round(gap / BASE_MS);
+      if (k >= 1 && Math.abs(gap - k * BASE_MS) < BASE_MS * 0.35) {
+        var v = av + k * BASE_MS;
+        if (Math.abs(v - B.disp) < 25) B.vdisp = v;
+      }
+    }
     var rate = video.playbackRate || 1;
     var dur = (B.media - A.media) * 1000 / rate;
 
@@ -729,7 +741,7 @@
     var set = cut ? -1 : freeSet();
     if (cut) D.cut++; else if (set < 0) D.noset++;
     if (!cut && set >= 0) {
-      if (net) { if (interpOn) runNet(a, b, sets[set], set, A.disp + latency); else sets[set].nn = false; }
+      if (net) { if (interpOn) runNet(a, b, sets[set], set, (A.vdisp || A.disp) + latency); else sets[set].nn = false; }
       else {
       sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
@@ -739,7 +751,7 @@
       computeProj(sets[set], gs);
       }
     }
-    var start = A.disp + latency, end = B.disp + latency;
+    var start = (A.vdisp || A.disp) + latency, end = B.vdisp + latency;
     var now = performance.now();
     if (pairs.length) start = Math.max(start, pairs[pairs.length - 1].end);
     if (end <= now) { D.late++; pairs = []; return; } // 너무 늦게 도착: 건너뜀
