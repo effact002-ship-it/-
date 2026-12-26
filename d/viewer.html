@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>FrameBoost PC</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font: 15px/1.6 "Malgun Gothic", sans-serif; }
+  #ui { max-width: 640px; margin: 8vh auto; padding: 24px 28px; background: #1c1c1c; border-radius: 12px; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  ol { padding-left: 20px; margin: 8px 0 16px; }
+  button { font: inherit; padding: 10px 18px; border: 0; border-radius: 8px; background: #3a7afe; color: #fff; cursor: pointer; }
+  button:disabled { background: #555; cursor: default; }
+  #st { margin-top: 14px; min-height: 1.6em; color: #9cf; white-space: pre-line; }
+  #msg { position: fixed; left: 50%; bottom: 6vh; transform: translateX(-50%); background: rgba(0,0,0,.8); color: #fff;
+         padding: 8px 16px; border-radius: 8px; display: none; z-index: 2147483647; }
+  video { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; object-fit: contain; background: #000; display: none; }
+  small { color: #999; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>FrameBoost PC</h1>
+  <div>라프텔 같은 브라우저 영상을 신경망으로 보간해서 모니터 주사율로 보여 줍니다.</div>
+  <ol>
+    <li>함께 열린 라프텔 창에서 영상을 재생하세요(창은 최대화 권장, 최소화하면 캡처가 멈춰요).</li>
+    <li>아래 <b>보간할 창 선택</b>을 누르고, 라프텔 창을 골라 <b>공유</b>를 누르세요.</li>
+    <li>전체화면으로 보간 화면이 뜹니다. 화면을 누르면 메뉴, <b>Esc</b>로 전체화면 해제.</li>
+  </ol>
+  <button id="go" disabled>신경망 불러오는 중…</button>
+  <div id="st"></div>
+  <p><small>소리는 라프텔 창에서 그대로 나옵니다. 화면은 보간 계산 때문에 약 0.1초 늦게 나와요.
+  라프텔 창을 보간 화면 뒤에 둔 채로 보세요.</small></p>
+</div>
+<div id="msg"></div>
+<video id="v" muted playsinline></video>
+<script>
+(function () {
+  var st = document.getElementById('st'), go = document.getElementById('go'), v = document.getElementById('v'), msg = document.getElementById('msg');
+  var msgT = 0;
+  function say(t) { msg.textContent = t; msg.style.display = 'block'; clearTimeout(msgT); msgT = setTimeout(function () { msg.style.display = 'none'; }, 4000); }
+  var P = 'fbpc_';
+  // 엔진이 쓰는 앱 브리지 흉내(설정은 이 PC 브라우저에 저장). PC에서는 소리 지연을 기본으로 끈다(소리는 라프텔 창에서 나옴)
+  var DEF = { async: '0', smallv: '0', target: '240' };
+  window.FBAndroid = {
+    getPref: function (k) { var x = localStorage.getItem(P + k); return x === null ? (DEF[k] || '') : x; },
+    setPref: function (k, val) { localStorage.setItem(P + k, val); },
+    toast: say, onMode: function () {}, setRefresh: function () {}
+  };
+  Promise.all([fetch('rife416l.json').then(function (r) { return r.text(); }), fetch('rife416l.bin').then(function (r) { return r.arrayBuffer(); })])
+    .then(function (a) {
+      window.__FBW = { meta: a[0], w: new Uint16Array(a[1]) };
+      go.disabled = false; go.textContent = '보간할 창 선택';
+    }, function (e) { st.textContent = '신경망 파일을 못 불러왔어요: ' + e; });
+
+  function isBlack() {
+    // 캡처가 검게만 오는지(보호된 영상) 확인: 작게 그려서 밝기 확인
+    var c = document.createElement('canvas'); c.width = 64; c.height = 36;
+    var g = c.getContext('2d'); g.drawImage(v, 0, 0, 64, 36);
+    var d = g.getImageData(0, 0, 64, 36).data, s = 0;
+    for (var i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
+    return s / (64 * 36 * 3) < 3;
+  }
+
+  go.onclick = async function () {
+    try {
+      var stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 60, max: 60 }, cursor: 'never', displaySurface: 'window' },
+        audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'include'
+      });
+      var tr = stream.getVideoTracks()[0];
+      v.srcObject = stream; v.style.display = 'block';
+      await v.play();
+      st.textContent = '캡처 중: ' + (tr.label || '');
+      tr.onended = function () { try { __FB.stop(); } catch (e) {} v.style.display = 'none'; st.textContent = '캡처가 끝났어요.'; if (document.fullscreenElement) document.exitFullscreen(); };
+      try { await document.documentElement.requestFullscreen(); } catch (e) {}
+      setTimeout(function () {
+        __FB.start();
+        setTimeout(function () {
+          if (isBlack()) say('캡처 화면이 검게 나와요. 이 창은 보호된 영상이라 캡처할 수 없을 수 있어요.');
+        }, 3000);
+      }, 300);
+    } catch (e) { st.textContent = '창 선택이 취소되었거나 실패했어요: ' + (e.message || e); }
+  };
+})();
+</script>
+<script src="rife_gl.js"></script>
+<script src="frameboost.js"></script>
+</body>
+</html>

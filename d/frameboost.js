@@ -35,7 +35,7 @@
   var NSLOT = 18, NSET = 10, NSET_NN = 16, PSIZE = 2.0;
   var MAX_LATENCY = 160;
   var LOOK_CAPS = [300, 500, 800]; // 신경망 미리 계산 상한(ms) 선택지
-  var TARGETS = [120, 144, 90, 60];
+  var TARGETS = [120, 144, 165, 240, 90, 60];
 
   var PRESETS = {
     high:     { name: '고품질', div: 3, nnW: 960 },
