@@ -92,7 +92,9 @@
 - 함정(중요): desynchronized:true 캔버스는 Windows에서 안 그린 프레임이 검게 나와 화면이 깜빡임(장면 바뀔 때 특히). PC는 desync=0 + preserveDrawingBuffer.
   검수(FB_GRAB=초)에서 출력에 완전 검정(평균 0) 프레임이 있으면 이 문제. 원본 캡처에는 검정 없음.
 - 함정: GPU 묶음을 1개씩만 맡기고 펜스를 기다리면 GPU가 놀아서 쌍당 50~120ms -> PC는 inflight=2, asap=1(바로 계산)로 쌍당 1프레임.
-- 키보드/마우스: 보간 화면 입력을 CDP Input.dispatch*로 라프텔에 넘김(Esc=끝, F=무시). 화면 클릭으로 메뉴 열기는 PC에서 끔(__FBNOTAP).
+- 키보드/마우스: 보간 화면을 WS_EX_TRANSPARENT|LAYERED|TOPMOST로 만들어 입력이 아래 창으로 그대로 감(overlay.ps1, 아무 창 모드도 동작).
+  Ctrl+Shift+M 통과 토글, Ctrl+Shift+Q 끝(overlay.ps1가 QUIT 출력). 실측: 라프텔에 pointerdown/click/keydown 도착, 전경 창이 라프텔.
+  예전 CDP 전달 코드는 남아 있으나 통과 상태에선 보간 화면이 입력을 못 받아 동작 안 함. 화면 클릭으로 메뉴 열기는 PC에서 끔(__FBNOTAP).
 - 자막: 라프텔은 영상에 박힌 자막(SubtitlePositioner는 비어 있음). DOM 자막이면 launch.js가 숨기고 따로 띄움.
   박힌 자막 보호(셰이더 subp, 기본 끔)는 시험 장면에서 아직 효과 확인 안 됨.
 - 추가 시점(PC): anch=0.33,0.67,0.17,0.83(앞이 우선), anchw=640(추가 시점은 작은 신경망 netA로), 기본 0.5는 960.

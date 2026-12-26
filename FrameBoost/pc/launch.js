@@ -195,6 +195,13 @@ const FULLSCREEN_JS = `(() => {
       // 크롬의 "창을 공유합니다" 막대 숨기기
       const hb = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'hidebar.ps1'), '-match', 'localhost:' + PORT], { windowsHide: true });
       hb.stdout.on('data', d => log('공유 막대: ' + String(d).trim()));
+      // 보간 화면을 "클릭이 통과하는 맨 위 창"으로: 마우스/키보드가 아래 영상 창에 그대로 감(Lossless Scaling처럼)
+      // Ctrl+Shift+M: 통과 켜기/끄기(끄면 FrameBoost 메뉴 사용), Ctrl+Shift+Q: 끝내기
+      if (!process.env.FB_NOTHROUGH) {
+        const ov = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'overlay.ps1')], { windowsHide: true });
+        ov.stdout.on('data', d => String(d).split(/\r?\n/).filter(Boolean).forEach(l => { log('보간 창: ' + l); if (l.trim() === 'QUIT') finish('Ctrl+Shift+Q'); }));
+        process.on('exit', () => { try { ov.kill(); } catch (e) {} });
+      }
     }, () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
   await untagTitle();
   // 검수용 화면 저장(FB_GRAB=초): 보간 출력을 초당 6장 + 2초마다 연속 12프레임, 같은 순간의 캡처 원본도 함께
@@ -234,6 +241,14 @@ const FULLSCREEN_JS = `(() => {
     const st = await v.evaluate(() => { try { const r = JSON.stringify(__FB._debug.stats()) + ' 긴작업' + JSON.stringify(window.__lt) + ' 큰간격' + JSON.stringify(window.__gp); window.__lt = []; window.__gp = []; return r; } catch (e) { return String(e); } }).catch(() => null);
     if (st) log('상태 ' + st);
   }, 10000);
+  // 보간 중에는 라프텔을 계속 전체화면으로(클릭/키가 라프텔로 가면서 전체화면이 풀릴 수 있음)
+  if (!ANY) setInterval(async () => {
+    const r = await cdp.send('Runtime.evaluate', { expression: '!!document.fullscreenElement || !document.querySelector("video")', returnByValue: true }).catch(() => null);
+    if (r && r.result && r.result.value === false) {
+      const f = await cdp.send('Runtime.evaluate', { expression: FULLSCREEN_JS.replace(/if \(v\.paused\) v\.play\(\)\.catch\(\(\) => \{\}\);/g, ''), userGesture: true, returnByValue: true }).catch(() => null);
+      log('라프텔 전체화면 다시: ' + (f && f.result && f.result.value));
+    }
+  }, 1500);
   // 라프텔 창이 닫히면 같이 끝
   if (!ANY) laf.on('disconnected', () => finish('라프텔 크롬 종료'));
 })().catch(e => { log('오류: ' + e.message); process.exit(1); });
