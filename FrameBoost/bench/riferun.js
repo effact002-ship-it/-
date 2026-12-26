@@ -3,11 +3,14 @@
 let pw; try { pw = require('playwright'); } catch (e) { pw = require('playwright-core'); }
 const http = require('http'), fs = require('fs'), path = require('path');
 const DIR = process.argv[2], TAG = process.argv[3], NW = +(process.argv[4] || 960), NH = +(process.argv[5] || 544);
+const SCD = process.env.SC || 'scenes', OW = +(process.env.OW || 960), OH = +(process.env.OH || 540);
+const ANCH = (process.env.ANCH || '').split(',').filter(Boolean).map(Number), ALLK = !!process.env.ALLK;
+const KS = (process.env.KS || '').split(',').filter(Boolean).map(Number);
 const ROOT = __dirname, JSP = process.env.RIFE_JS || path.join(ROOT, 'rife_gl.js');
 const scenes = (process.env.SCENES || 'pan,walk,face,enter,door,effect').split(',');
 const srv = http.createServer((q, r) => {
   const u = decodeURIComponent(q.url.split('?')[0]);
-  if (u === '/') { r.writeHead(200, { 'Content-Type': 'text/html' }); return r.end('<!doctype html><body><canvas id=c width=960 height=540></canvas></body>'); }
+  if (u === '/') { r.writeHead(200, { 'Content-Type': 'text/html' }); return r.end('<!doctype html><body><canvas id=c width=' + OW + ' height=' + OH + '></canvas></body>'); }
   let f = u === '/rife_gl.js' ? JSP : u.startsWith('/w/') ? path.join(DIR, path.basename(u)) : path.join(ROOT, u);
   if (!fs.existsSync(f)) { r.writeHead(404); return r.end(); }
   r.writeHead(200); fs.createReadStream(f).pipe(r);
@@ -32,14 +35,14 @@ const srv = http.createServer((q, r) => {
     gl.attachShader(pr, sh(gl.VERTEX_SHADER, '#version 300 es\nvoid main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }'));
     gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, `#version 300 es
 precision highp float;
-uniform sampler2D A; uniform sampler2D B; uniform sampler2D FL; uniform sampler2D MK; uniform float t; uniform vec2 outSize; uniform vec2 netSize;
+uniform sampler2D A; uniform sampler2D B; uniform sampler2D FL; uniform sampler2D MK; uniform float t; uniform vec2 outSize; uniform vec2 netSize; uniform float MKS; uniform float sa; uniform float sb; uniform float pure;
 out vec4 o;
 void main(){
   vec2 uv = vec2(gl_FragCoord.x, outSize.y - gl_FragCoord.y) / outSize;
-  vec4 f = texture(FL, uv); float m = 1.0 / (1.0 + exp(-texture(MK, uv).r));
+  vec4 f = texture(FL, uv); float m = 1.0 / (1.0 + exp(-MKS * texture(MK, uv).r));
   vec2 F0 = f.xy / netSize, F1 = f.zw / netSize;
-  vec3 a = texture(A, uv + 2.0 * t * F0).rgb, b = texture(B, uv + 2.0 * (1.0 - t) * F1).rgb;
-  float wa = (1.0 - t) * m, wb = t * (1.0 - m);
+  vec3 a = texture(A, uv + sa * F0).rgb, b = texture(B, uv + sb * F1).rgb;
+  float wa = pure > 0.5 ? m : (1.0 - t) * m, wb = pure > 0.5 ? 1.0 - m : t * (1.0 - m);
   o = vec4((a * wa + b * wb) / max(wa + wb, 1e-6), 1.0);
 }`));
     gl.linkProgram(pr);
@@ -47,11 +50,11 @@ void main(){
   }, [NW, NH]);
   const times = [];
   for (const sc of scenes) {
-    const draws = fs.readFileSync(path.join(ROOT, 'scenes', sc, 'meta.txt'), 'utf8').trim().split(' ').map(Number);
+    const draws = fs.readFileSync(path.join(ROOT, SCD, sc, 'meta.txt'), 'utf8').trim().split(' ').map(Number);
     const od = path.join(ROOT, 'out', TAG, sc); fs.mkdirSync(od, { recursive: true });
     for (let i = 0; i + 1 < draws.length; i++) {
-      const A = draws[i], B = draws[i + 1], step = B - A, ks = [Math.round(step * 0.25), Math.round(step * 0.5), Math.round(step * 0.75)];
-      const r = await p.evaluate(async ([sc, A, B, step, ks]) => {
+      const A = draws[i], B = draws[i + 1], step = B - A, ks = KS.length ? [...new Set(KS.map(f => Math.min(step - 1, Math.max(1, Math.round(step * f)))))] : ALLK ? Array.from({ length: step - 1 }, (_, j) => j + 1) : [Math.round(step * 0.25), Math.round(step * 0.5), Math.round(step * 0.75)];
+      const r = await p.evaluate(async ([sc, A, B, step, ks, PERT, ANCH, OW, OH, SCD, MKS]) => {
         const gl = __gl, net = __net, pr = __pr;
         const load = s => new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = s; });
         const pad = n => String(n).padStart(4, '0');
@@ -59,21 +62,32 @@ void main(){
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, im);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; };
-        const ta = mk(await load(`/scenes/${sc}/truth_${pad(A)}.png`)), tb = mk(await load(`/scenes/${sc}/truth_${pad(B)}.png`));
+        const ta = mk(await load(`/${SCD}/${sc}/truth_${pad(A)}.png`)), tb = mk(await load(`/${SCD}/${sc}/truth_${pad(B)}.png`));
         const t0 = performance.now();
-        net.load(0, ta, 960, 540, false); net.load(1, tb, 960, 540, false); const out = net.run(0.5);
+        const out = net.runAll(ta, tb, 0.5);
         const px = new Float32Array(4); const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out.flow, 0); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px); gl.deleteFramebuffer(fb);
         const ms = performance.now() - t0;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, 960, 540); gl.useProgram(pr);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, OW, OH); gl.useProgram(pr);
         const bind = (u, tex, name) => { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(gl.getUniformLocation(pr, name), u); };
         bind(0, ta, 'A'); bind(1, tb, 'B'); bind(2, out.flow, 'FL'); bind(3, out.mask, 'MK');
-        gl.uniform2f(gl.getUniformLocation(pr, 'outSize'), 960, 540); gl.uniform2f(gl.getUniformLocation(pr, 'netSize'), net.size[0], net.size[1]);
+        gl.uniform2f(gl.getUniformLocation(pr, 'outSize'), OW, OH); gl.uniform2f(gl.getUniformLocation(pr, 'netSize'), net.size[0], net.size[1]);
         const imgs = [];
-        for (const k of ks) { gl.uniform1f(gl.getUniformLocation(pr, 't'), k / step); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png')); }
+        const U = n => gl.getUniformLocation(pr, n);
+        // 모드: 기본(0.5 한 번, 비례), PERT(시점마다 신경망), ANCH(정해 둔 시점들에서만 신경망, 가까운 것을 비례로)
+        let lastT = 0.5;
+        for (const k of ks) {
+          const t = k / step; let tk = 0.5, pure = 0;
+          if (PERT) { tk = t; pure = 1; } else if (ANCH.length) { tk = ANCH.reduce((x, y) => Math.abs(y - t) < Math.abs(x - t) ? y : x); pure = 1; }
+          if (tk !== lastT) { net.runAll(ta, tb, tk); lastT = tk; }
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, OW, OH); gl.useProgram(pr);
+          bind(0, ta, 'A'); bind(1, tb, 'B'); bind(2, out.flow, 'FL'); bind(3, out.mask, 'MK');
+          gl.uniform1f(U('sa'), pure ? t / tk : 2 * t); gl.uniform1f(U('sb'), pure ? (1 - t) / (1 - tk) : 2 * (1 - t)); gl.uniform1f(U('pure'), pure);
+          gl.uniform1f(U('MKS'), MKS); gl.uniform1f(U('t'), t); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png'));
+        }
         gl.deleteTexture(ta); gl.deleteTexture(tb);
         return { imgs, ms };
-      }, [sc, A, B, step, ks]);
+      }, [sc, A, B, step, ks, !!process.env.PERT, ANCH, OW, OH, SCD, +(process.env.MKS || 1)]);
       times.push(r.ms);
       ks.forEach((k, j) => fs.writeFileSync(path.join(od, `${A}_${A + k}.png`), Buffer.from(r.imgs[j].split(',')[1], 'base64')));
     }

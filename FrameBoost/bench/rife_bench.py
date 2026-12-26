@@ -6,7 +6,8 @@ import os, sys, time, numpy as np, cv2, onnxruntime as ort
 ROOT = os.path.dirname(os.path.abspath(__file__))
 model, tag = sys.argv[1], sys.argv[2]
 div = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
-SC = 'scenes'
+SC = os.environ.get('SC', 'scenes')
+KS = [float(x) for x in os.environ.get('KS', '0.25,0.5,0.75').split(',')]
 scenes = (os.environ.get('SCENES') or 'pan,walk,face,enter,door,effect').split(',')
 prov = ['DmlExecutionProvider', 'CPUExecutionProvider'] if os.environ.get('CPU') is None else ['CPUExecutionProvider']
 sess = ort.InferenceSession(model, providers=prov)
@@ -29,7 +30,7 @@ for sc in scenes:
         H, W = ia.shape[:2]; w, h = int(round(W / div)), int(round(H / div))
         xa, xb = prep(ia, w, h), prep(ib, w, h)
         step = B - A
-        for k in (round(step * 0.25), round(step * 0.5), round(step * 0.75)):
+        for k in sorted(set(min(step - 1, max(1, round(step * f))) for f in KS)):
             t = k / step
             x = np.concatenate([xa, xb, np.full((1,) + xa.shape[1:], t, np.float32)], 0)[None]
             t0 = time.perf_counter(); y = sess.run(None, {inp: x})[0][0]; times.append(time.perf_counter() - t0)

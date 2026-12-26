@@ -8,17 +8,19 @@ import os, math, sys
 import numpy as np
 import cv2
 
-W, H = 960, 540
+S = int(os.environ.get('SCALE', '1'))  # 2 = 1920x1080 (모든 좌표/선 굵기 배율)
+W0 = 960
+W, H = 960 * S, 540 * S
 FPS = 120
-OUT = os.path.join(os.path.dirname(__file__), 'scenes')
+OUT = os.path.join(os.path.dirname(__file__), 'scenes' if S == 1 else 'scenes_hd')
 rng = np.random.default_rng(7)
 
 
 def painted_bg(w, h, seed, c1, c2):
     r = np.random.default_rng(seed)
-    n = r.random((h // 8 + 2, w // 8 + 2)).astype(np.float32)
+    n = r.random((h // (8 * S) + 2, w // (8 * S) + 2)).astype(np.float32)
     n = cv2.resize(n, (w, h), interpolation=cv2.INTER_CUBIC)
-    n = cv2.GaussianBlur(n, (0, 0), 6)
+    n = cv2.GaussianBlur(n, (0, 0), 6 * S)
     g = np.linspace(0, 1, h, dtype=np.float32)[:, None]
     t = np.clip(0.6 * g + 0.4 * n, 0, 1)[..., None]
     img = (np.array(c1, np.float32) * (1 - t) + np.array(c2, np.float32) * t)
@@ -26,11 +28,11 @@ def painted_bg(w, h, seed, c1, c2):
     for i in range(40):
         x = int(r.integers(0, w)); y = int(r.integers(0, h))
         col = tuple(float(v) for v in (img[y, x] * (0.8 + 0.3 * r.random())))
-        cv2.ellipse(img, (x, y), (int(r.integers(10, 60)), int(r.integers(5, 25))), float(r.integers(0, 180)), 0, 360, col, -1, cv2.LINE_AA)
+        cv2.ellipse(img, (x, y), (int(r.integers(10, 60)) * S, int(r.integers(5, 25)) * S), float(r.integers(0, 180)), 0, 360, col, -1, cv2.LINE_AA)
     for i in range(6):
-        x = int(r.integers(0, w - 80)); y = int(r.integers(h // 4, h - 120))
-        cv2.rectangle(img, (x, y), (x + 70, y + 110), (60, 50, 40), 3, cv2.LINE_AA)
-    img = cv2.GaussianBlur(img, (0, 0), 1.2)
+        x = int(r.integers(0, w - 80 * S)); y = int(r.integers(h // 4, h - 120 * S))
+        cv2.rectangle(img, (x, y), (x + 70 * S, y + 110 * S), (60, 50, 40), 3 * S, cv2.LINE_AA)
+    img = cv2.GaussianBlur(img, (0, 0), 1.2 * S)
     return np.clip(img, 0, 255).astype(np.uint8)
 
 
@@ -41,19 +43,21 @@ OUTLINE = (25, 20, 30)
 
 
 def poly(img, pts, fill, lw=3):
-    pts = np.array(pts, np.float32)
+    pts = np.array(pts, np.float32) * S; lw = int(round(lw * S))
     ip = np.round(pts * 16).astype(np.int32)
     cv2.fillPoly(img, [ip], fill, cv2.LINE_AA, shift=4)
     cv2.polylines(img, [ip], True, OUTLINE, lw, cv2.LINE_AA, shift=4)
 
 
 def circle(img, c, r, fill, lw=3):
+    c = (c[0] * S, c[1] * S); r = r * S; lw = int(round(lw * S)) if lw > 0 else lw
     cc = (int(round(c[0] * 16)), int(round(c[1] * 16)))
     cv2.circle(img, cc, int(r * 16), fill, -1, cv2.LINE_AA, shift=4)
     cv2.circle(img, cc, int(r * 16), OUTLINE, lw, cv2.LINE_AA, shift=4)
 
 
 def ellipse(img, c, ax, ang, fill, lw=2):
+    c = (c[0] * S, c[1] * S); ax = (ax[0] * S, ax[1] * S); lw = int(round(lw * S))
     cc = (int(round(c[0] * 16)), int(round(c[1] * 16)))
     axes = (max(1, int(ax[0] * 16)), max(1, int(ax[1] * 16)))
     cv2.ellipse(img, cc, axes, ang, 0, 360, fill, -1, cv2.LINE_AA, shift=4)
@@ -93,7 +97,7 @@ def character(img, x, y, s=1.0, arm=0.0, blink=0.0, mouth=0.0, tilt=0.0, skin=(1
 # ---------------------------------------------------------------- 장면 정의 (time: 초)
 
 def scene_pan(t):
-    off = int(round(t * 420))  # 초당 420px 카메라 패닝
+    off = int(round(t * 420 * S))  # 초당 420px 카메라 패닝
     img = BG_WIDE[:, off:off + W].copy()
     character(img, 480, 200, 1.0, arm=0.6, cloth=(120, 160, 120))
     return img
@@ -125,7 +129,7 @@ def scene_enter(t):
 
 
 def scene_door(t):
-    img = BG_WIDE[:, 600:600 + W].copy()
+    img = BG_WIDE[:, 600 * S:600 * S + W].copy()
     # 문이 경첩을 축으로 열림(원근감으로 폭이 줄어듦)
     a = min(1.0, t / 1.8) * 1.2
     hx = 300; w0 = 360
@@ -138,10 +142,10 @@ def scene_door(t):
 def scene_effect(t):
     img = (BG_ROOM * 0.35).astype(np.uint8)
     for k in range(5):
-        x = (t * 1500 + k * 260) % (W + 400) - 200
+        x = (t * 1500 + k * 260) % (W0 + 400) - 200
         y = 120 + k * 70
-        cv2.line(img, (int(x - 220), int(y + 40)), (int(x), int(y)), (60, 200, 255), 10, cv2.LINE_AA)
-        cv2.line(img, (int(x - 220), int(y + 40)), (int(x), int(y)), (220, 250, 255), 3, cv2.LINE_AA)
+        cv2.line(img, (int((x - 220) * S), int((y + 40) * S)), (int(x * S), int(y * S)), (60, 200, 255), 10 * S, cv2.LINE_AA)
+        cv2.line(img, (int((x - 220) * S), int((y + 40) * S)), (int(x * S), int(y * S)), (220, 250, 255), 3 * S, cv2.LINE_AA)
     character(img, 300, 200, 1.0, arm=-0.3 + t * 2.0)
     return img
 

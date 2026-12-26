@@ -2,7 +2,7 @@
 import os, sys, glob, numpy as np, cv2
 from multiprocessing import Pool
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SC = 'scenes_s' if os.environ.get('FAST') else 'scenes'
+SC = os.environ.get('SC') or ('scenes_s' if os.environ.get('FAST') else 'scenes')
 
 def one(job):
     tag, sc, f = job
