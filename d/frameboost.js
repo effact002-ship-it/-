@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var netA = null, ANCH_W = 0, BASE_MS = 0, KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var anchLevel = 0, anchGood = 0, lastSkip = 0, netA = null, ANCH_W = 0, BASE_MS = 0, KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -869,7 +869,7 @@
           for (q = 0; q < ANCHORS.length; q++) { st.af.push(newTex(1, gl.RGBA16F, aw, ah, gl.LINEAR)); st.am.push(newTex(1, gl.RGBA16F, aw, ah, gl.LINEAR)); }
           st.aw = aw; st.ah = ah;
         }
-        for (q = 0; q < ANCHORS.length; q++)
+        for (q = 0; q < Math.min(anchLevel, ANCHORS.length); q++) // 설정 순서가 우선순위
           jobs.push({ set: setIdx, st: st, extra: q, net: AN, job: AN.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, ANCHORS[q], st.af[q], st.am[q]), t0: 0 });
       }
     } catch (e) { netFail(e); }
@@ -1202,6 +1202,14 @@
     var playingAnim = !video.paused && pairs.length > 0;
     // 신경망: 제때 못 끝나면 먼저 미리 계산 여유를 늘리고, 상한에 닿았는데도 못 끝나면 품질을 낮춘다
     var nnBusy = false;
+    // 추가 시점 수 자동 조절: 기본 작업이 늦거나 건너뛰어지면 추가 시점부터 줄이고(화질 단계는 그대로), 3초 여유가 있으면 하나씩 늘림
+    if (net && ANCHORS.length) {
+      var bad = nnMissSec > 0 || D.skip > lastSkip;
+      lastSkip = D.skip;
+      if (bad && anchLevel > 0) { anchLevel = Math.max(0, anchLevel - 2); anchGood = 0; nnMissSec = 0; }
+      else if (!bad) { if (++anchGood >= 3 && anchLevel < ANCHORS.length) { anchLevel++; anchGood = 0; } }
+      else anchGood = 0;
+    }
     if (net) {
       var capNow = audioOn() ? 0 : 300; // 소리 맞춤이면 지연은 고정(lookCap)이라 여유를 더 늘릴 수 없음
       if (nnMissSec > 1) { if (nnBoost < capNow) nnBoost = Math.min(capNow, nnBoost + 60); else nnBusy = true; }
@@ -1794,7 +1802,7 @@
       var g = D.gaps.slice().sort(function (a, b) { return a - b; }), n = g.length;
       var r = { pairs: D.pairs, ok: D.ok, miss: D.miss, skip: D.skip, noset: D.noset, late: D.late, cut: D.cut, jobs: jobs.length,
         gapMed: n ? g[n >> 1] : 0, gap95: n ? g[Math.floor(n * 0.95)] : 0, gapMax: n ? g[n - 1] : 0,
-        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', anch: D.anch || 0, preempt: D.preempt || 0, cap: batchCap, slow: D.slow || 0, pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
+        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', anch: D.anch || 0, alv: anchLevel, preempt: D.preempt || 0, cap: batchCap, slow: D.slow || 0, pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
       D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
       return r;
     },
