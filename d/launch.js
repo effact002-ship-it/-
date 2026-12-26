@@ -245,7 +245,7 @@ const FULLSCREEN_JS = `(() => {
   if (!ANY) setInterval(async () => {
     const r = await cdp.send('Runtime.evaluate', { expression: '!!document.fullscreenElement || !document.querySelector("video")', returnByValue: true }).catch(() => null);
     if (r && r.result && r.result.value === false) {
-      const f = await cdp.send('Runtime.evaluate', { expression: FULLSCREEN_JS, userGesture: true, returnByValue: true }).catch(() => null);
+      const f = await cdp.send('Runtime.evaluate', { expression: FULLSCREEN_JS.replace(/if \(v\.paused\) v\.play\(\)\.catch\(\(\) => \{\}\);/g, ''), userGesture: true, returnByValue: true }).catch(() => null);
       log('라프텔 전체화면 다시: ' + (f && f.result && f.result.value));
     }
   }, 1500);
