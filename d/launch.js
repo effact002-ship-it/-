@@ -49,7 +49,7 @@ const FULLSCREEN_JS = `(() => {
   // FB_MODE=any: 라프텔이 아닌 아무 창(유튜브, 동영상 플레이어 등)을 직접 골라서 보간. 라프텔 자동 조작/키 전달/자막 처리는 없음
   const ANY = process.env.FB_MODE === 'any';
   let laf = { on() {} }, cdp = { send: async () => { throw new Error('라프텔 연결 없음'); }, on() {} };
-  let tagTitle = async () => {}, untagTitle = async () => {};
+  let tagTitle = async () => {}, untagTitle = async () => {}, player = null;
   const subQ = []; let subTarget = null;
   const TAG = 'FBSRC';
   if (!ANY) {
@@ -65,7 +65,7 @@ const FULLSCREEN_JS = `(() => {
   }
   laf = await pw.chromium.connectOverCDP(CDP);
   const findPlayer = () => { for (const c of laf.contexts()) for (const p of c.pages()) if (/laftel\.net\/player\//.test(p.url())) return p; return null; };
-  let player = findPlayer();
+  player = findPlayer();
   if (!player) log('라프텔에서 볼 애니를 재생해 주세요(재생 화면이 열리면 자동으로 시작해요)');
   while (!(player = findPlayer())) await sleep(1000);
   log('재생 화면: ' + player.url());
@@ -80,8 +80,16 @@ const FULLSCREEN_JS = `(() => {
   const fsr = await cdp.send('Runtime.evaluate', { expression: FULLSCREEN_JS, userGesture: true, returnByValue: true }).catch(e => ({ result: { value: e.message } }));
   log('라프텔 전체화면: ' + (fsr.result && fsr.result.value));
   // 창 자동 선택용 표시: 탭 제목 앞에 영문 표시를 잠깐 붙인다(한글 제목 일치가 불안정해서). 캡처가 시작되면 원래대로
-  tagTitle = () => cdp.send('Runtime.evaluate', { expression: 'window.__fbT = window.__fbT || document.title; document.title = "' + TAG + ' " + window.__fbT' }).catch(() => {});
-  untagTitle = () => cdp.send('Runtime.evaluate', { expression: 'if (window.__fbT) { document.title = window.__fbT; window.__fbT = null; }' }).catch(() => {});
+  // 사이트가 제목을 다시 써도 붙어 있게 50ms마다 다시 붙임(캡처가 시작되면 원래대로)
+  tagTitle = () => cdp.send('Runtime.evaluate', { expression: `(() => {
+    const T = '${TAG} ';
+    if (!window.__fbTI) window.__fbTI = setInterval(() => { if (!document.title.startsWith(T)) document.title = T + document.title; }, 50);
+    if (!document.title.startsWith(T)) document.title = T + document.title;
+  })()` }).catch(() => {});
+  untagTitle = () => cdp.send('Runtime.evaluate', { expression: `(() => {
+    if (window.__fbTI) { clearInterval(window.__fbTI); window.__fbTI = 0; }
+    if (document.title.startsWith('${TAG} ')) document.title = document.title.slice(${TAG.length + 1});
+  })()` }).catch(() => {});
   await tagTitle();
   // 자막: 라프텔 화면에서는 숨기고(보간되면 글자가 흔들림) 글자만 받아서 보간 화면 위에 따로 또렷하게 띄움
   await cdp.send('Runtime.addBinding', { name: '__fbSub' }).catch(() => {});
@@ -199,6 +207,7 @@ const FULLSCREEN_JS = `(() => {
   });
   await v.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 60000 });
   await tagTitle();
+  if (!ANY) { await player.bringToFront().catch(() => {}); await sleep(700); } // 창 제목이 실제로 바뀔 시간
   await v.click('#go');
   if (ANY) log('보간할 창을 골라 주세요');
   await v.waitForFunction(() => { const x = document.getElementById('v'); return x && x.videoWidth > 0; }, null, { timeout: ANY ? 300000 : 30000 })
