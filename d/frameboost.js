@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -114,6 +114,7 @@
     NN_STILL = parseFloat(getPref('still')); if (!(NN_STILL >= 0)) NN_STILL = 0.35;
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
+    NN_SUB = parseFloat(getPref('subp')) || 0; // 자막 보호 영역(화면 아래에서부터 비율, 0이면 끔)
     NN_INFLIGHT = Math.max(1, Math.min(3, parseInt(getPref('inflight'), 10) || 1));
     BATCH_DOWN = parseFloat(getPref('bdown')) || 0.5; // GPU가 밀릴 때 프레임당 계산량을 얼마나 줄일지(PC는 덜 줄임)
     // 추가 계산 시점(예: '0.25,0.75'). 비워 두면 쌍마다 신경망 1회(휴대폰 기본)
@@ -340,7 +341,7 @@
     'precision highp float;\n' +
     'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D NF; uniform sampler2D NM;\n' +
     'uniform float t; uniform vec2 nsize; uniform float sa; uniform float sb; uniform float pure;\n' +
-    'uniform float still; uniform float snap;\n' +
+    'uniform float still; uniform float snap; uniform float subp;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
     '  vec4 f = texture(NF, uv); float m = 1.0 / (1.0 + exp(-texture(NM, uv).r));\n' +
@@ -354,6 +355,20 @@
     '  float k = snap * smoothstep(0.12, 0.3, dif) * smoothstep(0.35, 0.75, unsure);\n' +
     '  c = mix(c, t < 0.5 ? a : b, k);\n' +
     // 거의 안 움직이는 곳: 미세한 움직임으로 흔들지 않고 원본 두 장을 그 자리에서 섞음(일렁거림 방지)
+    // 자막처럼 그 자리에 그대로 있는 글자(흰 글자/검은 테두리, 두 그림에서 같음): 움직임을 무시하고 원본 그대로
+    '  if (subp > 0.0 && uv.y < subp) {\n' +
+    '    vec2 px = 1.0 / vec2(textureSize(FA, 0));\n' +
+    '    float wA = 0.0, dA = 0.0, wB = 0.0, dB = 0.0;\n' +
+    '    for (int i = 0; i < 12; i++) {\n' +
+    '      float an = float(i) * 0.5236; vec2 q = uv + vec2(cos(an), sin(an)) * px * (i < 6 ? 2.5 : 5.0);\n' +
+    '      vec3 qa = texture(FA, q).rgb, qb = texture(FB, q).rgb;\n' +
+    '      wA += step(0.93, min(min(qa.r, qa.g), qa.b)); dA += step(max(max(qa.r, qa.g), qa.b), 0.2);\n' +
+    '      wB += step(0.93, min(min(qb.r, qb.g), qb.b)); dB += step(max(max(qb.r, qb.g), qb.b), 0.2);\n' +
+    '    }\n' +
+    // 자막 글자 주변: 다음 그림이 나올 때까지 앞 그림 그대로(자막은 그림이 바뀌는 순간에 바뀜). 같은 자막이면 어차피 같음
+    '    float txt = max(step(1.0, wA) * step(1.0, dA), step(1.0, wB) * step(1.0, dB));\n' +
+    '    c = mix(c, texture(FA, uv).rgb, txt);\n' +
+    '  }\n' +
     '  float mv = max(length(f.xy), length(f.zw));\n' +
     '  float s = 1.0 - smoothstep(still * 0.5, still, mv);\n' +
     '  if (s > 0.0) { vec3 a0 = texture(FA, uv).rgb, b0 = texture(FB, uv).rgb; c = mix(c, mix(a0, b0, t), s); }\n' +
@@ -1096,7 +1111,7 @@
       gl.uniform1f(U(P.nn, 't'), t);
       gl.uniform1f(U(P.nn, 'sa'), pure ? t / tk : 2 * t); gl.uniform1f(U(P.nn, 'sb'), pure ? (1 - t) / (1 - tk) : 2 * (1 - t));
       gl.uniform1f(U(P.nn, 'pure'), pure);
-      gl.uniform1f(U(P.nn, 'still'), NN_STILL); gl.uniform1f(U(P.nn, 'snap'), NN_SNAP);
+      gl.uniform1f(U(P.nn, 'still'), NN_STILL); gl.uniform1f(U(P.nn, 'snap'), NN_SNAP); gl.uniform1f(U(P.nn, 'subp'), NN_SUB);
       gl.uniform2f(U(P.nn, 'nsize'), nw, nh);
       draw();
       return;

@@ -50,17 +50,15 @@ void main(){
   c = mix(c, t < 0.5 ? a : b, k);
   if (SUBP > 0.0 && uv.y > 1.0 - SUBP) {
     vec2 px = 1.0 / vec2(textureSize(A, 0));
-    float wN = 0.0, dN = 0.0;
+    float wA = 0.0, dA = 0.0, wB = 0.0, dB = 0.0;
     for (int i = 0; i < 12; i++) {
       float an = float(i) * 0.5236; vec2 q = uv + vec2(cos(an), sin(an)) * px * (i < 6 ? 2.5 : 5.0);
       vec3 qa = texture(A, q).rgb, qb = texture(B, q).rgb;
-      float st = step(max(max(abs(qa.r - qb.r), abs(qa.g - qb.g)), abs(qa.b - qb.b)), 0.05);
-      wN += st * step(0.8, min(min(qa.r, qa.g), qa.b)); dN += st * step(max(max(qa.r, qa.g), qa.b), 0.3);
+      wA += step(0.93, min(min(qa.r, qa.g), qa.b)); dA += step(max(max(qa.r, qa.g), qa.b), 0.2);
+      wB += step(0.93, min(min(qb.r, qb.g), qb.b)); dB += step(max(max(qb.r, qb.g), qb.b), 0.2);
     }
-    vec3 p0 = texture(A, uv).rgb, p1 = texture(B, uv).rgb;
-    float ps = 1.0 - smoothstep(0.03, 0.08, max(max(abs(p0.r - p1.r), abs(p0.g - p1.g)), abs(p0.b - p1.b)));
-    float txt = ps * step(1.0, wN) * step(1.0, dN);
-    c = mix(c, mix(p0, p1, t), txt);
+    float txt = max(step(1.0, wA) * step(1.0, dA), step(1.0, wB) * step(1.0, dB));
+    c = mix(c, texture(A, uv).rgb, txt);
   }
   float mv = max(length(f.xy), length(f.zw));
   float s = 1.0 - smoothstep(STILL * 0.5, STILL, mv);
