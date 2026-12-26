@@ -854,9 +854,11 @@
       var at = jobs.length;
       // 추가 시점 작업이 계산 중이면 중단하고 처음부터 다시 하게 한다(기본 작업이 늦지 않게).
       // 신경망 안 중간 결과는 버리고, 그림 칸도 다시 읽게 한다(읽던 중 끊겼을 수 있음)
-      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; (jobs[0].net || net).key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
+      // 추가 작업이 따로 둔 신경망(netA)에서 돌고 있으면 서로 섞이지 않으므로 끊지 않고 기본 작업을 맨 앞에 넣는다
+      var sepA = jobs.length && jobs[0].extra >= 0 && jobs[0].net && jobs[0].net !== net;
+      if (!sepA && jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; (jobs[0].net || net).key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
       // 계산 중인 작업(맨 앞, 중단하지 않은 것)은 끊지 않고 그 뒤에
-      for (q = jobs.length && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
+      for (q = jobs.length && jobs[0].job.i > 0 && !sepA ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
       jobs.splice(at, 0, main);
       // 추가 시점(PC 등 여유 있는 GPU): 그 시점에서 신경망을 따로 돌려 비례 추정보다 정확하게
       // 그림 간격이 짧으면(초당 그림이 많은 장면) 한 번 계산으로 충분하고 GPU도 모자라므로 추가 계산은 하지 않는다
