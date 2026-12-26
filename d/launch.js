@@ -105,14 +105,17 @@ const FULLSCREEN_JS = `(() => {
     await v.exposeFunction('__fbSave', (name, data) => { fs.writeFileSync(path.join(gd, name), Buffer.from(data.split(',')[1], 'base64')); });
     await v.evaluate((secs) => {
       const cv = [...document.querySelectorAll('canvas')].find(c => c.width > 1000), vid = document.getElementById('v');
-      const W = 960, H = 540, o = document.createElement('canvas'); o.width = W; o.height = H; const g = o.getContext('2d');
-      const t0 = performance.now(); let lastS = -1, burst = 0, n = 0;
-      const shot = (name, src) => { g.drawImage(src, 0, 0, W, H); window.__fbSave(name, o.toDataURL('image/jpeg', 0.9)); };
+      // 프레임에서는 복사만(가벼움), 압축/저장은 나중에 천천히(검수가 화면을 끊지 않게)
+      const W = 960, H = 540, q = [];
+      const shot = (name, src) => { const c = document.createElement('canvas'); c.width = W; c.height = H; c.getContext('2d').drawImage(src, 0, 0, W, H); q.push([name, c]); };
+      const pump = () => { const it = q.shift(); if (it) window.__fbSave(it[0], it[1].toDataURL('image/jpeg', 0.9)); setTimeout(pump, q.length > 40 ? 5 : 60); };
+      pump();
+      const t0 = performance.now(); let lastS = -1, burst = 0, lastB = -1;
       const f = () => {
         const t = performance.now() - t0; if (t > secs * 1000) return;
         const ms = String(Math.round(t)).padStart(6, '0');
         if (burst > 0) { shot('b' + ms + '_out.jpg', cv); burst--; }
-        else if (Math.floor(t / 2000) !== Math.floor((t - 8) / 2000)) { burst = 12; shot('b' + ms + '_out.jpg', cv); }
+        else if (Math.floor(t / 2000) !== lastB) { lastB = Math.floor(t / 2000); burst = 11; shot('b' + ms + '_out.jpg', cv); shot('b' + ms + '_src.jpg', vid); }
         else if (Math.floor(t / 166.7) !== lastS) { lastS = Math.floor(t / 166.7); shot('s' + ms + '_out.jpg', cv); shot('s' + ms + '_src.jpg', vid); }
         requestAnimationFrame(f);
       };
