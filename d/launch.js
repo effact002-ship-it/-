@@ -36,6 +36,13 @@ const FULLSCREEN_JS = `(() => {
   fs.writeFileSync(LOG, '');
   process.env.PORT = PORT;
   try { require('./server.js'); } catch (e) { log('서버: ' + e.message); }
+  // FB_MODE=any: 라프텔이 아닌 아무 창(유튜브, 동영상 플레이어 등)을 직접 골라서 보간. 라프텔 자동 조작/키 전달/자막 처리는 없음
+  const ANY = process.env.FB_MODE === 'any';
+  let laf = { on() {} }, cdp = { send: async () => { throw new Error('라프텔 연결 없음'); }, on() {} };
+  let tagTitle = async () => {}, untagTitle = async () => {};
+  const subQ = []; let subTarget = null;
+  const TAG = 'FBSRC';
+  if (!ANY) {
   if (!(await up())) {
     log('라프텔 크롬 켜는 중');
     spawn(CHROME, LAF_ARGS.concat(['https://laftel.net']), { detached: true, stdio: 'ignore' }).unref();
@@ -45,13 +52,13 @@ const FULLSCREEN_JS = `(() => {
     log('라프텔 크롬에 연결할 수 없어요. 이미 켜진 "크롬 (애니 보간용)"을 닫고 다시 실행해 주세요(원격 조작 포트가 없는 상태로 켜져 있음).');
     return;
   }
-  const laf = await pw.chromium.connectOverCDP(CDP);
+  laf = await pw.chromium.connectOverCDP(CDP);
   const findPlayer = () => { for (const c of laf.contexts()) for (const p of c.pages()) if (/laftel\.net\/player\//.test(p.url())) return p; return null; };
   let player = findPlayer();
   if (!player) log('라프텔에서 볼 애니를 재생해 주세요(재생 화면이 열리면 자동으로 시작해요)');
   while (!(player = findPlayer())) await sleep(1000);
   log('재생 화면: ' + player.url());
-  const cdp = await player.context().newCDPSession(player);
+  cdp = await player.context().newCDPSession(player);
   // 영상이 실제로 나올 때까지 기다린 뒤 전체화면
   for (let i = 0; i < 60; i++) {
     const r = await cdp.send('Runtime.evaluate', { expression: '(() => { const v = document.querySelector("video"); return v ? v.readyState : -1; })()', returnByValue: true }).catch(() => null);
@@ -62,12 +69,10 @@ const FULLSCREEN_JS = `(() => {
   const fsr = await cdp.send('Runtime.evaluate', { expression: FULLSCREEN_JS, userGesture: true, returnByValue: true }).catch(e => ({ result: { value: e.message } }));
   log('라프텔 전체화면: ' + (fsr.result && fsr.result.value));
   // 창 자동 선택용 표시: 탭 제목 앞에 영문 표시를 잠깐 붙인다(한글 제목 일치가 불안정해서). 캡처가 시작되면 원래대로
-  const TAG = 'FBSRC';
-  const tagTitle = () => cdp.send('Runtime.evaluate', { expression: 'window.__fbT = window.__fbT || document.title; document.title = "' + TAG + ' " + window.__fbT' }).catch(() => {});
-  const untagTitle = () => cdp.send('Runtime.evaluate', { expression: 'if (window.__fbT) { document.title = window.__fbT; window.__fbT = null; }' }).catch(() => {});
+  tagTitle = () => cdp.send('Runtime.evaluate', { expression: 'window.__fbT = window.__fbT || document.title; document.title = "' + TAG + ' " + window.__fbT' }).catch(() => {});
+  untagTitle = () => cdp.send('Runtime.evaluate', { expression: 'if (window.__fbT) { document.title = window.__fbT; window.__fbT = null; }' }).catch(() => {});
   await tagTitle();
   // 자막: 라프텔 화면에서는 숨기고(보간되면 글자가 흔들림) 글자만 받아서 보간 화면 위에 따로 또렷하게 띄움
-  const subQ = []; let subTarget = null;
   await cdp.send('Runtime.addBinding', { name: '__fbSub' }).catch(() => {});
   cdp.on('Runtime.bindingCalled', e => { if (e.name !== '__fbSub') return; if (subTarget) subTarget(e.payload); else subQ.push(e.payload); });
   const SUB_JS = `(() => {
@@ -96,12 +101,13 @@ const FULLSCREEN_JS = `(() => {
     log('이동: ' + (r.result && r.result.value));
   }
   await sleep(1200);
+  } // !ANY
 
   // 보간 화면
   const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
     headless: false, executablePath: CHROME, viewport: null,
     ignoreDefaultArgs: process.env.FB_AUTO ? ['--mute-audio', '--hide-scrollbars'] : ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
-    args: ['--auto-select-desktop-capture-source=' + TAG, '--kiosk'].concat(process.env.FB_FAKEUI ? ['--use-fake-ui-for-media-stream'] : []).concat([ '--no-first-run',
+    args: (ANY ? [] : ['--auto-select-desktop-capture-source=' + TAG]).concat(['--kiosk']).concat(process.env.FB_FAKEUI ? ['--use-fake-ui-for-media-stream'] : []).concat([ '--no-first-run',
       '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'])
   });
   const v = ctx.pages()[0] || await ctx.newPage();
@@ -182,7 +188,8 @@ const FULLSCREEN_JS = `(() => {
   await v.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 60000 });
   await tagTitle();
   await v.click('#go');
-  await v.waitForFunction(() => { const x = document.getElementById('v'); return x && x.videoWidth > 0; }, null, { timeout: 30000 })
+  if (ANY) log('보간할 창을 골라 주세요');
+  await v.waitForFunction(() => { const x = document.getElementById('v'); return x && x.videoWidth > 0; }, null, { timeout: ANY ? 300000 : 30000 })
     .then(() => {
       log('보간 시작');
       // 크롬의 "창을 공유합니다" 막대 숨기기
@@ -228,5 +235,5 @@ const FULLSCREEN_JS = `(() => {
     if (st) log('상태 ' + st);
   }, 10000);
   // 라프텔 창이 닫히면 같이 끝
-  laf.on('disconnected', () => finish('라프텔 크롬 종료'));
+  if (!ANY) laf.on('disconnected', () => finish('라프텔 크롬 종료'));
 })().catch(e => { log('오류: ' + e.message); process.exit(1); });
