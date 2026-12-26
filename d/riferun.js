@@ -35,11 +35,11 @@ const srv = http.createServer((q, r) => {
     gl.attachShader(pr, sh(gl.VERTEX_SHADER, '#version 300 es\nvoid main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }'));
     gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, `#version 300 es
 precision highp float;
-uniform sampler2D A; uniform sampler2D B; uniform sampler2D FL; uniform sampler2D MK; uniform float t; uniform vec2 outSize; uniform vec2 netSize; uniform float sa; uniform float sb; uniform float pure;
+uniform sampler2D A; uniform sampler2D B; uniform sampler2D FL; uniform sampler2D MK; uniform float t; uniform vec2 outSize; uniform vec2 netSize; uniform float MKS; uniform float sa; uniform float sb; uniform float pure;
 out vec4 o;
 void main(){
   vec2 uv = vec2(gl_FragCoord.x, outSize.y - gl_FragCoord.y) / outSize;
-  vec4 f = texture(FL, uv); float m = 1.0 / (1.0 + exp(-texture(MK, uv).r));
+  vec4 f = texture(FL, uv); float m = 1.0 / (1.0 + exp(-MKS * texture(MK, uv).r));
   vec2 F0 = f.xy / netSize, F1 = f.zw / netSize;
   vec3 a = texture(A, uv + sa * F0).rgb, b = texture(B, uv + sb * F1).rgb;
   float wa = pure > 0.5 ? m : (1.0 - t) * m, wb = pure > 0.5 ? 1.0 - m : t * (1.0 - m);
@@ -54,7 +54,7 @@ void main(){
     const od = path.join(ROOT, 'out', TAG, sc); fs.mkdirSync(od, { recursive: true });
     for (let i = 0; i + 1 < draws.length; i++) {
       const A = draws[i], B = draws[i + 1], step = B - A, ks = KS.length ? [...new Set(KS.map(f => Math.min(step - 1, Math.max(1, Math.round(step * f)))))] : ALLK ? Array.from({ length: step - 1 }, (_, j) => j + 1) : [Math.round(step * 0.25), Math.round(step * 0.5), Math.round(step * 0.75)];
-      const r = await p.evaluate(async ([sc, A, B, step, ks, PERT, ANCH, OW, OH, SCD]) => {
+      const r = await p.evaluate(async ([sc, A, B, step, ks, PERT, ANCH, OW, OH, SCD, MKS]) => {
         const gl = __gl, net = __net, pr = __pr;
         const load = s => new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = s; });
         const pad = n => String(n).padStart(4, '0');
@@ -83,11 +83,11 @@ void main(){
           gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, OW, OH); gl.useProgram(pr);
           bind(0, ta, 'A'); bind(1, tb, 'B'); bind(2, out.flow, 'FL'); bind(3, out.mask, 'MK');
           gl.uniform1f(U('sa'), pure ? t / tk : 2 * t); gl.uniform1f(U('sb'), pure ? (1 - t) / (1 - tk) : 2 * (1 - t)); gl.uniform1f(U('pure'), pure);
-          gl.uniform1f(U('t'), t); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png'));
+          gl.uniform1f(U('MKS'), MKS); gl.uniform1f(U('t'), t); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png'));
         }
         gl.deleteTexture(ta); gl.deleteTexture(tb);
         return { imgs, ms };
-      }, [sc, A, B, step, ks, !!process.env.PERT, ANCH, OW, OH, SCD]);
+      }, [sc, A, B, step, ks, !!process.env.PERT, ANCH, OW, OH, SCD, +(process.env.MKS || 1)]);
       times.push(r.ms);
       ks.forEach((k, j) => fs.writeFileSync(path.join(od, `${A}_${A + k}.png`), Buffer.from(r.imgs[j].split(',')[1], 'base64')));
     }
