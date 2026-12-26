@@ -1726,7 +1726,9 @@
       D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
       return r;
     },
-    net: function () { return net; }
+    net: function () { return net; },
+    /** 현재 화면 지연(ms): PC판 자막을 화면에 맞춰 늦게 띄울 때 씀 */
+    lat: function () { return running && interpOn ? latency : 0; }
   };
 
   FB._test = {
