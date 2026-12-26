@@ -99,6 +99,27 @@ const FULLSCREEN_JS = `(() => {
       hb.stdout.on('data', d => log('공유 막대: ' + String(d).trim()));
     }, () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
   await untagTitle();
+  // 검수용 화면 저장(FB_GRAB=초): 보간 출력을 초당 6장 + 2초마다 연속 12프레임, 같은 순간의 캡처 원본도 함께
+  if (process.env.FB_GRAB) {
+    const gd = path.join(__dirname, 'grab'); fs.rmSync(gd, { recursive: true, force: true }); fs.mkdirSync(gd);
+    await v.exposeFunction('__fbSave', (name, data) => { fs.writeFileSync(path.join(gd, name), Buffer.from(data.split(',')[1], 'base64')); });
+    await v.evaluate((secs) => {
+      const cv = [...document.querySelectorAll('canvas')].find(c => c.width > 1000), vid = document.getElementById('v');
+      const W = 960, H = 540, o = document.createElement('canvas'); o.width = W; o.height = H; const g = o.getContext('2d');
+      const t0 = performance.now(); let lastS = -1, burst = 0, n = 0;
+      const shot = (name, src) => { g.drawImage(src, 0, 0, W, H); window.__fbSave(name, o.toDataURL('image/jpeg', 0.9)); };
+      const f = () => {
+        const t = performance.now() - t0; if (t > secs * 1000) return;
+        const ms = String(Math.round(t)).padStart(6, '0');
+        if (burst > 0) { shot('b' + ms + '_out.jpg', cv); burst--; }
+        else if (Math.floor(t / 2000) !== Math.floor((t - 8) / 2000)) { burst = 12; shot('b' + ms + '_out.jpg', cv); }
+        else if (Math.floor(t / 166.7) !== lastS) { lastS = Math.floor(t / 166.7); shot('s' + ms + '_out.jpg', cv); shot('s' + ms + '_src.jpg', vid); }
+        requestAnimationFrame(f);
+      };
+      requestAnimationFrame(() => requestAnimationFrame(f));
+    }, +process.env.FB_GRAB);
+    log('화면 저장 중: ' + process.env.FB_GRAB + '초');
+  }
   // 상태 기록(10초마다): 문제 생겼을 때 launch.log로 확인
   await v.evaluate(() => {
     // 멈칫 원인 조사: 50ms 넘는 긴 작업과 100ms 넘는 화면 갱신 간격을 기록
