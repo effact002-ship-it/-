@@ -33,6 +33,16 @@ const FULLSCREEN_JS = `(() => {
 })()`;
 
 (async () => {
+  // 이미 켜진 FrameBoost가 있으면 끄고 시작(같은 보간 화면 프로필/포트를 같이 쓸 수 없음)
+  const PIDF = path.join(__dirname, 'launch.pid');
+  try {
+    const old = +fs.readFileSync(PIDF, 'utf8');
+    if (old && old !== process.pid) {
+      try { process.kill(old, 0); require('child_process').execSync('taskkill /PID ' + old + ' /T /F', { stdio: 'ignore' }); await sleep(1500); } catch (e) {}
+    }
+  } catch (e) {}
+  fs.writeFileSync(PIDF, String(process.pid));
+  process.on('exit', () => { try { if (+fs.readFileSync(PIDF, 'utf8') === process.pid) fs.unlinkSync(PIDF); } catch (e) {} });
   fs.writeFileSync(LOG, '');
   process.env.PORT = PORT;
   try { require('./server.js'); } catch (e) { log('서버: ' + e.message); }
@@ -45,7 +55,8 @@ const FULLSCREEN_JS = `(() => {
   if (!ANY) {
   if (!(await up())) {
     log('라프텔 크롬 켜는 중');
-    spawn(CHROME, LAF_ARGS.concat(['https://laftel.net']), { detached: true, stdio: 'ignore' }).unref();
+    // cmd start로 띄워서 이 프로그램의 자식이 아니게(FrameBoost를 다시 켤 때 라프텔 크롬까지 같이 꺼지지 않게)
+    spawn('cmd', ['/c', 'start', '""', CHROME].concat(LAF_ARGS, ['https://laftel.net']), { detached: true, stdio: 'ignore', windowsVerbatimArguments: false }).unref();
     for (let i = 0; i < 30 && !(await up()); i++) await sleep(500);
   }
   if (!(await up())) {
@@ -107,7 +118,7 @@ const FULLSCREEN_JS = `(() => {
   const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
     headless: false, executablePath: CHROME, viewport: null,
     ignoreDefaultArgs: process.env.FB_AUTO ? ['--mute-audio', '--hide-scrollbars'] : ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
-    args: (ANY ? [] : ['--auto-select-desktop-capture-source=' + TAG]).concat(['--kiosk']).concat(process.env.FB_FAKEUI ? ['--use-fake-ui-for-media-stream'] : []).concat([ '--no-first-run',
+    args: (ANY ? (process.env.FB_PICK ? ['--auto-select-desktop-capture-source=' + process.env.FB_PICK] : []) : ['--auto-select-desktop-capture-source=' + TAG]).concat(['--kiosk']).concat(process.env.FB_FAKEUI ? ['--use-fake-ui-for-media-stream'] : []).concat([ '--no-first-run',
       '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'])
   });
   const v = ctx.pages()[0] || await ctx.newPage();
@@ -122,7 +133,8 @@ const FULLSCREEN_JS = `(() => {
   await v.exposeFunction('__fbQuit', () => finish('Esc'));
   ctx.on('close', () => finish('창 닫힘'));
   await v.goto('http://localhost:' + PORT + '/');
-  await v.evaluate((g) => { try { localStorage.setItem('fbpc_pdb', g ? '1' : '0'); } catch (e) {} }, !!process.env.FB_GRAB); // 화면 저장 검수 때만 캔버스 내용 유지
+  if (ANY) await v.evaluate(() => { window.__FBANY = true; });
+  await v.evaluate((g) => { try { localStorage.setItem('fbpc_pdb', g ? '1' : '0'); localStorage.setItem('fbpca_pdb', g ? '1' : '0'); } catch (e) {} }, !!process.env.FB_GRAB); // 화면 저장 검수 때만 캔버스 내용 유지
   await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
   await v.evaluate(() => {
     const el = document.createElement('div');
