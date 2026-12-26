@@ -46,7 +46,7 @@ void main(){
   vec3 c = (a * wa + b * wb) / max(wa + wb, 1e-6);
   float dif = max(max(abs(a.r - b.r), abs(a.g - b.g)), abs(a.b - b.b));
   float unsure = 1.0 - abs(2.0 * m - 1.0);
-  float k = SNAP * smoothstep(0.12, 0.3, dif) * smoothstep(0.35, 0.75, unsure);
+  float k = min(SNAP, 1.0) * smoothstep(SNAP > 1.5 ? 0.06 : 0.12, SNAP > 1.5 ? 0.18 : 0.3, dif) * smoothstep(SNAP > 1.5 ? 0.2 : 0.35, SNAP > 1.5 ? 0.6 : 0.75, unsure);
   c = mix(c, t < 0.5 ? a : b, k);
   float mv = max(length(f.xy), length(f.zw));
   float s = 1.0 - smoothstep(STILL * 0.5, STILL, mv);
