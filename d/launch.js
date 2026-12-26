@@ -116,6 +116,7 @@ const FULLSCREEN_JS = `(() => {
   await v.exposeFunction('__fbQuit', () => finish('Esc'));
   ctx.on('close', () => finish('창 닫힘'));
   await v.goto('http://localhost:' + PORT + '/');
+  await v.evaluate((g) => { try { localStorage.setItem('fbpc_pdb', g ? '1' : '0'); } catch (e) {} }, !!process.env.FB_GRAB); // 화면 저장 검수 때만 캔버스 내용 유지
   await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
   await v.evaluate(() => {
     const el = document.createElement('div');
