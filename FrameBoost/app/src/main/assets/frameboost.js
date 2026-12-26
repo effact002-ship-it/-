@@ -115,6 +115,7 @@
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
     KEEP_ORIG = getPref('orig') !== '0';
+    ANCH_MIN_GAP = parseFloat(getPref('anchgap')) || 70; // 이 간격(ms)보다 짧은 그림 쌍은 추가 시점 안 함
     ANCH_W = parseInt(getPref('anchw'), 10) || 0; // 추가 시점용 신경망 가로 크기(0이면 기본 신경망 사용)
     BASE_MS = parseFloat(getPref('base')) || 0; // 원본 프레임 간격(ms) 맞춤, 0이면 끔(휴대폰: 영상 시각이 정확해서 필요 없음)
     NN_SUB = parseFloat(getPref('subp')) || 0; // 자막 보호 영역(화면 아래에서부터 비율, 0이면 끔)
@@ -695,6 +696,21 @@
     }
   }
 
+  /** 원본 프레임 간격 자동 추정(BASE_MS<0): 최근 그림 간격들이 24/25/30/60fps 중 어느 간격의 배수에 가장 잘 맞는지 */
+  var baseGaps = [], baseCur = 0, baseN = 0;
+  function autoBase(g) {
+    if (g > 5 && g < 400) { baseGaps.push(g); if (baseGaps.length > 60) baseGaps.shift(); }
+    if (++baseN % 15 !== 0 || baseGaps.length < 20) return baseCur;
+    var C = [41.708, 40, 33.367, 16.683], best = 0, bestE = 1e9;
+    for (var c = 0; c < C.length; c++) {
+      var e = 0;
+      for (var i = 0; i < baseGaps.length; i++) { var k = Math.max(1, Math.round(baseGaps[i] / C[c])); e += Math.abs(baseGaps[i] - k * C[c]) / C[c]; }
+      e /= baseGaps.length;
+      if (e < bestE - 0.01) { bestE = e; best = C[c]; }
+    }
+    baseCur = bestE < 0.12 ? best : 0; // 잘 안 맞으면(가변 프레임 등) 보정 안 함
+    return baseCur;
+  }
   function onDistinct(b) {
     srcCount++;
     dirty = true;
@@ -705,10 +721,11 @@
     // 캡처 시각 흔들림 보정(PC 창 캡처는 그림이 도착하는 시각이 ±10ms 흔들려 움직임 속도가 들쭉날쭉 -> 끊겨 보임).
     // 원본 프레임 간격(BASE_MS, 24fps)의 배수에 가까우면 그 배수로 맞추고, 실제 시각과 너무 벌어지면 다시 실제 시각으로
     B.vdisp = B.disp;
-    if (BASE_MS > 0) {
-      var av = A.vdisp || A.disp, gap = B.disp - av, k = Math.round(gap / BASE_MS);
-      if (k >= 1 && Math.abs(gap - k * BASE_MS) < BASE_MS * 0.35) {
-        var v = av + k * BASE_MS;
+    var base = BASE_MS < 0 ? autoBase(B.disp - A.disp) : BASE_MS;
+    if (base > 0) {
+      var BASE = base, av = A.vdisp || A.disp, gap = B.disp - av, k = Math.round(gap / BASE);
+      if (k >= 1 && Math.abs(gap - k * BASE) < BASE * 0.35) {
+        var v = av + k * BASE;
         if (Math.abs(v - B.disp) < 25) B.vdisp = v;
       }
     }
@@ -854,9 +871,11 @@
       var at = jobs.length;
       // 추가 시점 작업이 계산 중이면 중단하고 처음부터 다시 하게 한다(기본 작업이 늦지 않게).
       // 신경망 안 중간 결과는 버리고, 그림 칸도 다시 읽게 한다(읽던 중 끊겼을 수 있음)
-      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; (jobs[0].net || net).key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
+      // 추가 작업이 따로 둔 신경망(netA)에서 돌고 있으면 서로 섞이지 않으므로 끊지 않고 기본 작업을 맨 앞에 넣는다
+      var sepA = jobs.length && jobs[0].extra >= 0 && jobs[0].net && jobs[0].net !== net;
+      if (!sepA && jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; (jobs[0].net || net).key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
       // 계산 중인 작업(맨 앞, 중단하지 않은 것)은 끊지 않고 그 뒤에
-      for (q = jobs.length && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
+      for (q = jobs.length && jobs[0].job.i > 0 && !sepA ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
       jobs.splice(at, 0, main);
       // 추가 시점(PC 등 여유 있는 GPU): 그 시점에서 신경망을 따로 돌려 비례 추정보다 정확하게
       // 그림 간격이 짧으면(초당 그림이 많은 장면) 한 번 계산으로 충분하고 GPU도 모자라므로 추가 계산은 하지 않는다
@@ -876,7 +895,7 @@
   }
   /** 추가 시점용 신경망: ANCH_W가 기본보다 작으면 따로 하나 더 만든다(가중치는 같음) */
   function anchorNet() {
-    if (!(ANCH_W > 0) || ANCH_W >= allocNnW) return net;
+    if (!(ANCH_W > 0) || ANCH_W > allocNnW) return net; // 같은 크기여도 따로 둔다(기본 작업이 끼어들 때 추가 작업을 다시 시작하지 않아도 됨)
     var ns = FBRife.fitSize(ANCH_W, capW, capH);
     if (!netA) { var W = netWeights(); netA = FBRife.loadNet(gl, W.meta, W.w); netA.mode = net.mode; }
     if (!netA.size || netA.size[0] !== ns[0] || netA.size[1] !== ns[1]) {
