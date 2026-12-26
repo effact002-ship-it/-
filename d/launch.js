@@ -33,6 +33,16 @@ const FULLSCREEN_JS = `(() => {
 })()`;
 
 (async () => {
+  // 이미 켜진 FrameBoost가 있으면 끄고 시작(같은 보간 화면 프로필/포트를 같이 쓸 수 없음)
+  const PIDF = path.join(__dirname, 'launch.pid');
+  try {
+    const old = +fs.readFileSync(PIDF, 'utf8');
+    if (old && old !== process.pid) {
+      try { process.kill(old, 0); require('child_process').execSync('taskkill /PID ' + old + ' /T /F', { stdio: 'ignore' }); await sleep(1500); } catch (e) {}
+    }
+  } catch (e) {}
+  fs.writeFileSync(PIDF, String(process.pid));
+  process.on('exit', () => { try { if (+fs.readFileSync(PIDF, 'utf8') === process.pid) fs.unlinkSync(PIDF); } catch (e) {} });
   fs.writeFileSync(LOG, '');
   process.env.PORT = PORT;
   try { require('./server.js'); } catch (e) { log('서버: ' + e.message); }
@@ -45,7 +55,8 @@ const FULLSCREEN_JS = `(() => {
   if (!ANY) {
   if (!(await up())) {
     log('라프텔 크롬 켜는 중');
-    spawn(CHROME, LAF_ARGS.concat(['https://laftel.net']), { detached: true, stdio: 'ignore' }).unref();
+    // cmd start로 띄워서 이 프로그램의 자식이 아니게(FrameBoost를 다시 켤 때 라프텔 크롬까지 같이 꺼지지 않게)
+    spawn('cmd', ['/c', 'start', '""', CHROME].concat(LAF_ARGS, ['https://laftel.net']), { detached: true, stdio: 'ignore', windowsVerbatimArguments: false }).unref();
     for (let i = 0; i < 30 && !(await up()); i++) await sleep(500);
   }
   if (!(await up())) {
