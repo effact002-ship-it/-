@@ -66,7 +66,7 @@ const FULLSCREEN_JS = `(() => {
   // 보간 화면
   const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
     headless: false, executablePath: CHROME, viewport: null,
-    ignoreDefaultArgs: ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
+    ignoreDefaultArgs: process.env.FB_AUTO ? ['--mute-audio', '--hide-scrollbars'] : ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
     args: ['--auto-select-desktop-capture-source=라프텔', '--kiosk', '--no-first-run',
       '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows']
   });
