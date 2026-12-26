@@ -72,7 +72,7 @@ const FULLSCREEN_JS = `(() => {
   const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
     headless: false, executablePath: CHROME, viewport: null,
     ignoreDefaultArgs: process.env.FB_AUTO ? ['--mute-audio', '--hide-scrollbars'] : ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
-    args: ['--auto-select-desktop-capture-source=' + TAG, '--kiosk'].concat(process.env.FB_REALUI ? [] : ['--use-fake-ui-for-media-stream']).concat([ '--no-first-run',
+    args: ['--auto-select-desktop-capture-source=' + TAG, '--kiosk'].concat(process.env.FB_FAKEUI ? ['--use-fake-ui-for-media-stream'] : []).concat([ '--no-first-run',
       '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'])
   });
   const v = ctx.pages()[0] || await ctx.newPage();
@@ -92,7 +92,12 @@ const FULLSCREEN_JS = `(() => {
   await tagTitle();
   await v.click('#go');
   await v.waitForFunction(() => { const x = document.getElementById('v'); return x && x.videoWidth > 0; }, null, { timeout: 30000 })
-    .then(() => log('보간 시작'), () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
+    .then(() => {
+      log('보간 시작');
+      // 크롬의 "창을 공유합니다" 막대 숨기기
+      const hb = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'hidebar.ps1'), '-match', 'localhost:' + PORT], { windowsHide: true });
+      hb.stdout.on('data', d => log('공유 막대: ' + String(d).trim()));
+    }, () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
   await untagTitle();
   // 상태 기록(10초마다): 문제 생겼을 때 launch.log로 확인
   await v.evaluate(() => {
