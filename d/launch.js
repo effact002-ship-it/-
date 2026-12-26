@@ -72,8 +72,8 @@ const FULLSCREEN_JS = `(() => {
   const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
     headless: false, executablePath: CHROME, viewport: null,
     ignoreDefaultArgs: process.env.FB_AUTO ? ['--mute-audio', '--hide-scrollbars'] : ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
-    args: ['--auto-select-desktop-capture-source=' + TAG, '--kiosk', '--no-first-run',
-      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows']
+    args: ['--auto-select-desktop-capture-source=' + TAG, '--kiosk'].concat(process.env.FB_REALUI ? [] : ['--use-fake-ui-for-media-stream']).concat([ '--no-first-run',
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'])
   });
   const v = ctx.pages()[0] || await ctx.newPage();
   let closing = false;

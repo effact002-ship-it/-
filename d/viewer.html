@@ -40,7 +40,7 @@
   var P = 'fbpc_';
   // 엔진이 쓰는 앱 브리지 흉내(설정은 이 PC 브라우저에 저장).
   // 소리는 캡처한 탭 소리를 여기서 화면만큼 늦춰 틀고, 원래 탭에서는 안 나게 한다(입모양 맞춤)
-  var DEF = { async: '0', smallv: '0', target: '240', anch: '', autolv: 'high', look: '300' };
+  var DEF = { async: '0', smallv: '0', target: '240', anch: '', autolv: 'high', look: '300', osd: '0' };
   window.FBAndroid = {
     // 자동 화질은 매번 고품질에서 시작(PC GPU는 그대로라 지난번에 내려간 단계를 기억할 필요 없음)
     getPref: function (k) { if (k === 'autolv') return 'high'; var x = localStorage.getItem(P + k); return x === null ? (DEF[k] || '') : x; },
@@ -69,6 +69,22 @@
     for (var i = 0; i < d.length; i += 4) s += d[i] + d[i + 1] + d[i + 2];
     return s / (64 * 36 * 3) < 3;
   }
+
+  // 마우스를 2.5초 움직이지 않으면 메뉴 버튼과 커서를 숨긴다
+  var hideT = 0, hidden = false;
+  function fabs() { return [].filter.call(document.querySelectorAll('div'), function (e) { return e.textContent === '메뉴' && e.style.position === 'fixed'; }); }
+  function setHidden(h) {
+    hidden = h;
+    document.documentElement.style.cursor = h ? 'none' : '';
+    document.body.style.cursor = h ? 'none' : '';
+    fabs().forEach(function (e) { e.style.opacity = h ? '0' : '1'; e.style.transition = 'opacity .3s'; });
+  }
+  function autoHide() {
+    var wake = function () { if (hidden) setHidden(false); clearTimeout(hideT); hideT = setTimeout(function () { setHidden(true); }, 2500); };
+    ['mousemove', 'pointerdown', 'keydown'].forEach(function (n) { document.addEventListener(n, wake, true); });
+    wake();
+  }
+  var cs = document.createElement('style'); cs.textContent = 'html[style*="cursor: none"] * { cursor: none !important; }'; document.head.appendChild(cs);
 
   go.onclick = async function () {
     try {
@@ -99,6 +115,7 @@
       document.addEventListener('pointerdown', fs, true); document.addEventListener('keydown', fs, true);
       setTimeout(function () {
         __FB.start();
+        autoHide();
         setTimeout(function () {
           if (isBlack()) say('캡처 화면이 검게 나와요. 이 창은 보호된 영상이라 캡처할 수 없을 수 있어요.');
         }, 3000);
