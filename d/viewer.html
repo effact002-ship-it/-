@@ -40,7 +40,7 @@
   var P = 'fbpc_';
   // 엔진이 쓰는 앱 브리지 흉내(설정은 이 PC 브라우저에 저장).
   // 소리는 캡처한 탭 소리를 여기서 화면만큼 늦춰 틀고, 원래 탭에서는 안 나게 한다(입모양 맞춤)
-  var DEF = { async: '0', smallv: '0', target: '240', anch: '', autolv: 'high', look: '300', osd: '0', bdown: '0.8', asap: '1' };
+  var DEF = { async: '0', smallv: '0', target: '240', anch: '', autolv: 'high', look: '300', osd: '0', bdown: '0.8', asap: '1', inflight: '2' };
   window.FBAndroid = {
     // 자동 화질은 매번 고품질에서 시작(PC GPU는 그대로라 지난번에 내려간 단계를 기억할 필요 없음)
     getPref: function (k) { if (k === 'autolv') return 'high'; var x = localStorage.getItem(P + k); return x === null ? (DEF[k] || '') : x; },

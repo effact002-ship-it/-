@@ -60,7 +60,7 @@
   // 신경망(RIFE) 모드: net = 신경망, nnW/nnH = 신경망 해상도, nnMs = 그림 쌍 하나 처리 시간(평균)
   var engineMode = 'nn', net = null, nnW = 0, nnH = 0, nnMs = 0, nnFence = null, nnT0 = 0, nnFail = '';
   // 신경망 작업 대기열(프레임마다 몇 단계씩 실행), 미리 계산 여유(nnBoost), 제때 못 끝난 횟수
-  var batchFence = null, batchCap = 8, batchSlow = false, MAX_JOBS = 3, benchText = '', benchUntil = 0;
+  var batchFences = [], NN_INFLIGHT = 1, batchCap = 8, batchSlow = false, MAX_JOBS = 3, benchText = '', benchUntil = 0;
   var allocNnW = 0, stepCap = 4, smoothRun = 0, lastSteps = 0, lastDt = 0, dts = [];
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
@@ -114,6 +114,7 @@
     NN_STILL = parseFloat(getPref('still')); if (!(NN_STILL >= 0)) NN_STILL = 0.35;
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
+    NN_INFLIGHT = Math.max(1, Math.min(3, parseInt(getPref('inflight'), 10) || 1));
     BATCH_DOWN = parseFloat(getPref('bdown')) || 0.5; // GPU가 밀릴 때 프레임당 계산량을 얼마나 줄일지(PC는 덜 줄임)
     // 추가 계산 시점(예: '0.25,0.75'). 비워 두면 쌍마다 신경망 1회(휴대폰 기본)
     ANCHORS = (getPref('anch') || '').split(',').map(parseFloat).filter(function (x) { return x > 0.02 && x < 0.98 && Math.abs(x - 0.5) > 0.02; });
@@ -420,7 +421,7 @@
     P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
     P.nn = prog(FS_NN);
-    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0; batchFence = null; batchCap = 8; batchSlow = false;
+    net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0; batchFences = []; batchCap = 8; batchSlow = false;
     if (engineMode === 'nn') initNet();
     P.splat = prog(FS_SPLAT, VS_SPLAT);
     capW = capH = 0;
@@ -870,14 +871,15 @@
     }
     // GPU가 앞 묶음을 아직 못 끝냈으면 이번 프레임은 넣지 않는다(쌓이면 화면 출력이 그 뒤에 밀려 멈칫함).
     // 다음 프레임까지 못 끝낼 만큼 무거우면 묶음 크기를 줄이고, 제때 끝나면 조금씩 늘린다.
-    if (batchFence) {
-      if (gl.getSyncParameter(batchFence, gl.SYNC_STATUS) !== gl.SIGNALED) {
-        if (!batchSlow) { batchCap = Math.max(1, Math.floor(batchCap * BATCH_DOWN)); batchSlow = true; D.slow = (D.slow || 0) + 1; }
-        return;
-      }
-      gl.deleteSync(batchFence); batchFence = null;
+    // 끝난 묶음 정리. 아직 안 끝난 묶음이 허용 개수(PC는 2: GPU가 쉬지 않게)만큼 있으면 이번 프레임은 쉼
+    while (batchFences.length && gl.getSyncParameter(batchFences[0], gl.SYNC_STATUS) === gl.SIGNALED) {
+      gl.deleteSync(batchFences.shift());
       if (!batchSlow) batchCap = Math.min(80, batchCap + 1);
       batchSlow = false;
+    }
+    if (batchFences.length >= NN_INFLIGHT) {
+      if (!batchSlow) { batchCap = Math.max(1, Math.floor(batchCap * BATCH_DOWN)); batchSlow = true; D.slow = (D.slow || 0) + 1; }
+      return;
     }
     // PC처럼 GPU가 넉넉하면 마감에 맞춰 나누지 않고 바로 계산(마감 직전에 끝나게 나누면 조금만 밀려도 놓침)
     budget = ANCHORS.length || NN_ASAP ? batchCap : Math.max(1, Math.min(budget, batchCap));
@@ -899,7 +901,7 @@
           while (jobs.length && !pairUsesSet(jobs[0].set)) jobs.shift();
         }
       }
-      batchFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      batchFences.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
       gl.flush();
     } catch (e) { jobs = []; netFail(e); }
   }
