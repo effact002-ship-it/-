@@ -95,8 +95,14 @@ const FULLSCREEN_JS = `(() => {
     .then(() => log('보간 시작'), () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
   await untagTitle();
   // 상태 기록(10초마다): 문제 생겼을 때 launch.log로 확인
+  await v.evaluate(() => {
+    // 멈칫 원인 조사: 50ms 넘는 긴 작업과 100ms 넘는 화면 갱신 간격을 기록
+    window.__lt = []; window.__gp = [];
+    try { new PerformanceObserver(l => l.getEntries().forEach(e => window.__lt.push(Math.round(e.duration)))).observe({ entryTypes: ['longtask'] }); } catch (e) {}
+    let last = 0; const f = t => { if (last && t - last > 100) window.__gp.push(Math.round(t - last)); last = t; requestAnimationFrame(f); }; requestAnimationFrame(f);
+  }).catch(() => {});
   setInterval(async () => {
-    const st = await v.evaluate(() => { try { return JSON.stringify(__FB._debug.stats()); } catch (e) { return String(e); } }).catch(() => null);
+    const st = await v.evaluate(() => { try { const r = JSON.stringify(__FB._debug.stats()) + ' 긴작업' + JSON.stringify(window.__lt) + ' 큰간격' + JSON.stringify(window.__gp); window.__lt = []; window.__gp = []; return r; } catch (e) { return String(e); } }).catch(() => null);
     if (st) log('상태 ' + st);
   }, 10000);
   // 라프텔 창이 닫히면 같이 끝
