@@ -66,6 +66,35 @@ const FULLSCREEN_JS = `(() => {
   const tagTitle = () => cdp.send('Runtime.evaluate', { expression: 'window.__fbT = window.__fbT || document.title; document.title = "' + TAG + ' " + window.__fbT' }).catch(() => {});
   const untagTitle = () => cdp.send('Runtime.evaluate', { expression: 'if (window.__fbT) { document.title = window.__fbT; window.__fbT = null; }' }).catch(() => {});
   await tagTitle();
+  // 자막: 라프텔 화면에서는 숨기고(보간되면 글자가 흔들림) 글자만 받아서 보간 화면 위에 따로 또렷하게 띄움
+  const subQ = []; let subTarget = null;
+  await cdp.send('Runtime.addBinding', { name: '__fbSub' }).catch(() => {});
+  cdp.on('Runtime.bindingCalled', e => { if (e.name !== '__fbSub') return; if (subTarget) subTarget(e.payload); else subQ.push(e.payload); });
+  const SUB_JS = `(() => {
+    if (window.__fbSubOn) return 'already'; window.__fbSubOn = 1;
+    const st = document.createElement('style'); st.textContent = '[class*="SubtitlePositioner"]{opacity:0 !important}'; document.head.appendChild(st);
+    let last = null;
+    const send = () => {
+      const e = document.querySelector('[class*="SubtitlePositioner"]'); const text = e ? e.innerText.trim() : '';
+      if (text === last) return; last = text;
+      let style = null, bottom = 0.08;
+      if (e && text) {
+        const leaf = [...e.querySelectorAll('*')].reverse().find(x => x.textContent.trim()) || e, cs = getComputedStyle(leaf);
+        style = { fs: parseFloat(cs.fontSize) / innerHeight, fw: cs.fontWeight, col: cs.color, sh: cs.textShadow, stroke: cs.webkitTextStroke, ff: cs.fontFamily, bg: cs.backgroundColor, lh: cs.lineHeight };
+        const r = e.getBoundingClientRect(); bottom = Math.max(0, (innerHeight - r.bottom) / innerHeight);
+      }
+      window.__fbSub(JSON.stringify({ text, style, bottom }));
+    };
+    new MutationObserver(send).observe(document.body, { subtree: true, childList: true, characterData: true });
+    setInterval(send, 50);
+    return 'ok';
+  })()`;
+  const subr = await cdp.send('Runtime.evaluate', { expression: SUB_JS, returnByValue: true }).catch(e => ({ result: { value: e.message } }));
+  log('자막 따로 띄우기: ' + (subr.result && subr.result.value));
+  if (process.env.FB_SEEK) { // 검수용: 해당 초로 이동
+    const r = await cdp.send('Runtime.evaluate', { expression: '(() => { const v = document.querySelector("video"); v.currentTime = ' + (+process.env.FB_SEEK) + '; v.play(); return v.currentTime + "/" + v.duration; })()', userGesture: true, returnByValue: true }).catch(e => ({ result: { value: e.message } }));
+    log('이동: ' + (r.result && r.result.value));
+  }
   await sleep(1200);
 
   // 보간 화면
@@ -80,7 +109,7 @@ const FULLSCREEN_JS = `(() => {
   const finish = async (why) => {
     if (closing) return; closing = true;
     log('보간 끝: ' + why);
-    await cdp.send('Runtime.evaluate', { expression: 'document.fullscreenElement && document.exitFullscreen()', userGesture: true }).catch(() => {});
+    await cdp.send('Runtime.evaluate', { expression: 'document.fullscreenElement && document.exitFullscreen(); document.querySelectorAll("style").forEach(s => { if (s.textContent.indexOf("SubtitlePositioner") >= 0) s.remove(); }); window.__fbSubOn = 0;', userGesture: true }).catch(() => {});
     await ctx.close().catch(() => {});
     process.exit(0);
   };
@@ -88,6 +117,67 @@ const FULLSCREEN_JS = `(() => {
   ctx.on('close', () => finish('창 닫힘'));
   await v.goto('http://localhost:' + PORT + '/');
   await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
+  await v.evaluate(() => {
+    const el = document.createElement('div');
+    el.style.cssText = 'position:fixed;left:3%;right:3%;bottom:8%;z-index:2147483646;text-align:center;white-space:pre-line;pointer-events:none;' +
+      'color:#fff;font:bold 48px "Malgun Gothic",sans-serif;text-shadow:0 0 4px #000,0 0 4px #000,0 0 3px #000;display:none;';
+    document.body.appendChild(el);
+    // 라프텔에서 자막이 바뀐 순간 + 보간 화면 지연만큼 뒤에 바꿈(화면과 맞춤)
+    window.__fbSubShow = (json) => {
+      const p = JSON.parse(json), lat = (window.__FB && __FB._debug && __FB._debug.lat) ? __FB._debug.lat() : 0;
+      setTimeout(() => {
+        if (!p.text) { el.style.display = 'none'; return; }
+        el.textContent = p.text;
+        const s = p.style || {};
+        if (s.fs) el.style.fontSize = (s.fs * innerHeight) + 'px';
+        if (s.fw) el.style.fontWeight = s.fw;
+        if (s.col) el.style.color = s.col;
+        if (s.ff) el.style.fontFamily = s.ff;
+        if (s.sh && s.sh !== 'none') el.style.textShadow = s.sh;
+        if (s.stroke && !/^0px/.test(s.stroke)) el.style.webkitTextStroke = s.stroke;
+        if (s.bg && s.bg !== 'rgba(0, 0, 0, 0)') el.style.background = s.bg;
+        el.style.bottom = (p.bottom * 100) + '%';
+        el.style.display = 'block';
+      }, lat + 30);
+    };
+  });
+  subTarget = (pl) => v.evaluate((x) => window.__fbSubShow(x), pl).catch(() => {});
+  while (subQ.length) subTarget(subQ.shift());
+  // 키보드/마우스를 라프텔로 넘김(보간 화면에서도 원래 창처럼 앞뒤 넘기기, 일시정지, 음량, 클릭)
+  const lafSize = await cdp.send('Runtime.evaluate', { expression: '[innerWidth, innerHeight]', returnByValue: true }).then(r => r.result.value).catch(() => [1920, 1080]);
+  let busyMove = false;
+  await v.exposeFunction('__fbInput', async (ev) => {
+    try {
+      if (ev.k) {
+        const p = { type: ev.k, key: ev.key, code: ev.code, windowsVirtualKeyCode: ev.kc, nativeVirtualKeyCode: ev.kc, modifiers: ev.mod };
+        if (ev.k === 'keyDown' && ev.key.length === 1) p.text = ev.key;
+        await cdp.send('Input.dispatchKeyEvent', p);
+      } else {
+        if (ev.m === 'mouseMoved') { if (busyMove) return; busyMove = true; }
+        const x = ev.x * lafSize[0] / ev.w, y = ev.y * lafSize[1] / ev.h;
+        const p = { type: ev.m, x, y, modifiers: ev.mod, button: ev.m === 'mouseMoved' ? 'none' : 'left', clickCount: ev.m === 'mouseMoved' ? 0 : 1 };
+        if (ev.m === 'mouseWheel') { p.deltaX = ev.dx; p.deltaY = ev.dy; p.button = 'none'; }
+        await cdp.send('Input.dispatchMouseEvent', p);
+        busyMove = false;
+      }
+    } catch (e) { busyMove = false; }
+  });
+  await v.evaluate(() => {
+    window.__FBNOTAP = true;
+    const mod = e => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+    const own = e => { const t = e.target; return !(t === document.documentElement || t === document.body || t.tagName === 'CANVAS' || t.tagName === 'VIDEO'); };
+    const key = (k) => e => {
+      if (e.key === 'Escape' || e.key === 'f' || e.key === 'F' || e.key === 'F11') return; // 끝내기/전체화면은 보간 화면 것
+      e.preventDefault(); window.__fbInput({ k, key: e.key, code: e.code, kc: e.keyCode, mod: mod(e) });
+    };
+    document.addEventListener('keydown', key('keyDown'), true);
+    document.addEventListener('keyup', key('keyUp'), true);
+    const mouse = (m) => e => { if (own(e)) return; window.__fbInput({ m, x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, mod: mod(e) }); };
+    document.addEventListener('mousemove', mouse('mouseMoved'), true);
+    document.addEventListener('mousedown', e => { if (e.button === 0) mouse('mousePressed')(e); }, true);
+    document.addEventListener('mouseup', e => { if (e.button === 0) mouse('mouseReleased')(e); }, true);
+    document.addEventListener('wheel', e => { if (own(e)) return; window.__fbInput({ m: 'mouseWheel', x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, dx: e.deltaX, dy: e.deltaY, mod: mod(e) }); }, { capture: true, passive: true });
+  });
   await v.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 60000 });
   await tagTitle();
   await v.click('#go');
