@@ -421,7 +421,9 @@
   function draw() { gl.drawArrays(gl.TRIANGLES, 0, 3); }
 
   function initGl() {
-    gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, desynchronized: true });
+    // desynchronized(저지연 화면 직접 출력): 휴대폰에서는 지연이 줄지만, PC(Windows)에서는 안 그린 프레임이 검게 나와 깜빡임 -> PC는 끔
+    var desync = getPref('desync') !== '0';
+    gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, desynchronized: desync, preserveDrawingBuffer: !desync });
     if (!gl) throw new Error('이 브라우저에서 WebGL2를 쓸 수 없어요');
     if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) {
       throw new Error('GPU가 필요한 기능(half float 렌더링)을 지원하지 않아요');
