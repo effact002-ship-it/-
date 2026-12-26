@@ -72,8 +72,8 @@ const FULLSCREEN_JS = `(() => {
   const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
     headless: false, executablePath: CHROME, viewport: null,
     ignoreDefaultArgs: process.env.FB_AUTO ? ['--mute-audio', '--hide-scrollbars'] : ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
-    args: ['--auto-select-desktop-capture-source=' + TAG, '--kiosk', '--no-first-run',
-      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows']
+    args: ['--auto-select-desktop-capture-source=' + TAG, '--kiosk'].concat(process.env.FB_FAKEUI ? ['--use-fake-ui-for-media-stream'] : []).concat([ '--no-first-run',
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'])
   });
   const v = ctx.pages()[0] || await ctx.newPage();
   let closing = false;
@@ -92,8 +92,38 @@ const FULLSCREEN_JS = `(() => {
   await tagTitle();
   await v.click('#go');
   await v.waitForFunction(() => { const x = document.getElementById('v'); return x && x.videoWidth > 0; }, null, { timeout: 30000 })
-    .then(() => log('보간 시작'), () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
+    .then(() => {
+      log('보간 시작');
+      // 크롬의 "창을 공유합니다" 막대 숨기기
+      const hb = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'hidebar.ps1'), '-match', 'localhost:' + PORT], { windowsHide: true });
+      hb.stdout.on('data', d => log('공유 막대: ' + String(d).trim()));
+    }, () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
   await untagTitle();
+  // 검수용 화면 저장(FB_GRAB=초): 보간 출력을 초당 6장 + 2초마다 연속 12프레임, 같은 순간의 캡처 원본도 함께
+  if (process.env.FB_GRAB) {
+    const gd = path.join(__dirname, 'grab'); fs.rmSync(gd, { recursive: true, force: true }); fs.mkdirSync(gd);
+    await v.exposeFunction('__fbSave', (name, data) => { fs.writeFileSync(path.join(gd, name), Buffer.from(data.split(',')[1], 'base64')); });
+    await v.evaluate((secs) => {
+      let cv = null; const vid = document.getElementById('v');
+      // 프레임에서는 복사만(가벼움), 압축/저장은 나중에 천천히(검수가 화면을 끊지 않게)
+      const W = 960, H = 540, q = [];
+      const shot = (name, src) => { const c = document.createElement('canvas'); c.width = W; c.height = H; c.getContext('2d').drawImage(src, 0, 0, W, H); q.push([name, c]); };
+      const pump = () => { const it = q.shift(); if (it) window.__fbSave(it[0], it[1].toDataURL('image/jpeg', 0.9)); setTimeout(pump, q.length > 40 ? 5 : 60); };
+      pump();
+      const t0 = performance.now(); let lastS = -1, burst = 0, lastB = -1;
+      const f = () => {
+        if (!cv) { cv = [...document.querySelectorAll('canvas')].find(c => c.width > 1000); if (!cv) { requestAnimationFrame(f); return; } }
+        const t = performance.now() - t0; if (t > secs * 1000) return;
+        const ms = String(Math.round(t)).padStart(6, '0');
+        if (burst > 0) { shot('b' + ms + '_out.jpg', cv); burst--; }
+        else if (Math.floor(t / 2000) !== lastB) { lastB = Math.floor(t / 2000); burst = 11; shot('b' + ms + '_out.jpg', cv); shot('b' + ms + '_src.jpg', vid); }
+        else if (Math.floor(t / 166.7) !== lastS) { lastS = Math.floor(t / 166.7); shot('s' + ms + '_out.jpg', cv); shot('s' + ms + '_src.jpg', vid); }
+        requestAnimationFrame(f);
+      };
+      requestAnimationFrame(() => requestAnimationFrame(f));
+    }, +process.env.FB_GRAB);
+    log('화면 저장 중: ' + process.env.FB_GRAB + '초');
+  }
   // 상태 기록(10초마다): 문제 생겼을 때 launch.log로 확인
   await v.evaluate(() => {
     // 멈칫 원인 조사: 50ms 넘는 긴 작업과 100ms 넘는 화면 갱신 간격을 기록
