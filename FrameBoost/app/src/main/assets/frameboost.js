@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var anchLevel = 0, anchGood = 0, lastSkip = 0, netA = null, ANCH_W = 0, BASE_MS = 0, KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -115,6 +115,8 @@
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
     KEEP_ORIG = getPref('orig') !== '0';
+    ANCH_W = parseInt(getPref('anchw'), 10) || 0; // 추가 시점용 신경망 가로 크기(0이면 기본 신경망 사용)
+    BASE_MS = parseFloat(getPref('base')) || 0; // 원본 프레임 간격(ms) 맞춤, 0이면 끔(휴대폰: 영상 시각이 정확해서 필요 없음)
     NN_SUB = parseFloat(getPref('subp')) || 0; // 자막 보호 영역(화면 아래에서부터 비율, 0이면 끔)
     NN_INFLIGHT = Math.max(1, Math.min(3, parseInt(getPref('inflight'), 10) || 1));
     BATCH_DOWN = parseFloat(getPref('bdown')) || 0.5; // GPU가 밀릴 때 프레임당 계산량을 얼마나 줄일지(PC는 덜 줄임)
@@ -340,14 +342,19 @@
   // 신경망 모드 합성: 그림 쌍마다 t=0.5에서 구한 움직임(중간->A, 중간->B)을 시점 t에 맞게 비례로 늘이거나 줄여 쓴다
   var FS_NN = '#version 300 es\n' +
     'precision highp float;\n' +
-    'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D NF; uniform sampler2D NM;\n' +
+    'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D NF; uniform sampler2D NM; uniform sampler2D NF2; uniform sampler2D NM2;\n' +
+    'uniform float w2; uniform float sa2; uniform float sb2; uniform vec2 nsize2;\n' +
     'uniform float t; uniform vec2 nsize; uniform float sa; uniform float sb; uniform float pure;\n' +
     'uniform float still; uniform float snap; uniform float subp;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
-    '  vec4 f = texture(NF, uv); float m = 1.0 / (1.0 + exp(-texture(NM, uv).r));\n' +
-    '  vec3 a = texture(FA, uv + sa * f.xy / nsize).rgb;\n' +
-    '  vec3 b = texture(FB, uv + sb * f.zw / nsize).rgb;\n' +
+    '  vec4 f = texture(NF, uv); float lg = texture(NM, uv).r;\n' +
+    '  vec2 g0 = sa * f.xy / nsize, g1 = sb * f.zw / nsize;\n' +
+    // 두 계산 시점 사이: 움직임을 시점 거리로 섞어서(화면을 두 번 겹치지 않고) 이어지게 -> 시점이 바뀌는 순간 튀지 않음
+    '  if (w2 > 0.0) { vec4 h = texture(NF2, uv); g0 = mix(g0, sa2 * h.xy / nsize2, w2); g1 = mix(g1, sb2 * h.zw / nsize2, w2); lg = mix(lg, texture(NM2, uv).r, w2); f = mix(f, h, w2); }\n' +
+    '  float m = 1.0 / (1.0 + exp(-lg));\n' +
+    '  vec3 a = texture(FA, uv + g0).rgb;\n' +
+    '  vec3 b = texture(FB, uv + g1).rgb;\n' +
     '  float wa = mix((1.0 - t) * m, m, pure), wb = mix(t * (1.0 - m), 1.0 - m, pure);\n' +
     '  vec3 c = (a * wa + b * wb) / max(wa + wb, 1e-6);\n' +
     // 모양이 바뀐 곳(두 쪽이 크게 다르고 섞는 비율도 애매한 곳): 반투명 겹침 대신 중간에서 바로 넘어감
@@ -439,6 +446,7 @@
     P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
     P.nn = prog(FS_NN);
+    if (netA) { try { netA.free(); } catch (e) {} } netA = null;
     net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0; batchFences = []; batchCap = 8; batchSlow = false;
     if (engineMode === 'nn') initNet();
     P.splat = prog(FS_SPLAT, VS_SPLAT);
@@ -649,6 +657,7 @@
     sl.state = 'pending';
     sl.media = media;
     sl.disp = disp;
+    sl.vdisp = 0;
     sl.serial = ++serial;
     pending.push(s);
   }
@@ -693,6 +702,16 @@
     lastDistinct = b;
     if (a < 0) return;
     var A = slots[a], B = slots[b];
+    // 캡처 시각 흔들림 보정(PC 창 캡처는 그림이 도착하는 시각이 ±10ms 흔들려 움직임 속도가 들쭉날쭉 -> 끊겨 보임).
+    // 원본 프레임 간격(BASE_MS, 24fps)의 배수에 가까우면 그 배수로 맞추고, 실제 시각과 너무 벌어지면 다시 실제 시각으로
+    B.vdisp = B.disp;
+    if (BASE_MS > 0) {
+      var av = A.vdisp || A.disp, gap = B.disp - av, k = Math.round(gap / BASE_MS);
+      if (k >= 1 && Math.abs(gap - k * BASE_MS) < BASE_MS * 0.35) {
+        var v = av + k * BASE_MS;
+        if (Math.abs(v - B.disp) < 25) B.vdisp = v;
+      }
+    }
     var rate = video.playbackRate || 1;
     var dur = (B.media - A.media) * 1000 / rate;
 
@@ -724,7 +743,7 @@
     var set = cut ? -1 : freeSet();
     if (cut) D.cut++; else if (set < 0) D.noset++;
     if (!cut && set >= 0) {
-      if (net) { if (interpOn) runNet(a, b, sets[set], set, A.disp + latency); else sets[set].nn = false; }
+      if (net) { if (interpOn) runNet(a, b, sets[set], set, (A.vdisp || A.disp) + latency); else sets[set].nn = false; }
       else {
       sets[set].nn = false;
       var gs = [gm[0] / thumbW, gm[1] / thumbH];
@@ -734,7 +753,7 @@
       computeProj(sets[set], gs);
       }
     }
-    var start = A.disp + latency, end = B.disp + latency;
+    var start = (A.vdisp || A.disp) + latency, end = B.vdisp + latency;
     var now = performance.now();
     if (pairs.length) start = Math.max(start, pairs[pairs.length - 1].end);
     if (end <= now) { D.late++; pairs = []; return; } // 너무 늦게 도착: 건너뜀
@@ -828,13 +847,14 @@
     }
     for (var q = jobs.length - 1; q >= 0; q--) if (jobs[q].set === setIdx) jobs.splice(q, 1);
     st.ad = [];
+    for (q = 0; q < pairs.length; q++) if (pairs[q].set === setIdx) pairs[q].pts = null;
     try {
       // 기본 작업(t=0.5)은 추가 시점 작업보다 앞에 둔다: 추가 작업은 남는 힘으로만
       var main = { set: setIdx, st: st, extra: -1, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, 0.5, st.nflow, st.nmask), t0: 0 };
       var at = jobs.length;
       // 추가 시점 작업이 계산 중이면 중단하고 처음부터 다시 하게 한다(기본 작업이 늦지 않게).
       // 신경망 안 중간 결과는 버리고, 그림 칸도 다시 읽게 한다(읽던 중 끊겼을 수 있음)
-      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; net.key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
+      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; (jobs[0].net || net).key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
       // 계산 중인 작업(맨 앞, 중단하지 않은 것)은 끊지 않고 그 뒤에
       for (q = jobs.length && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
       jobs.splice(at, 0, main);
@@ -842,15 +862,29 @@
       // 그림 간격이 짧으면(초당 그림이 많은 장면) 한 번 계산으로 충분하고 GPU도 모자라므로 추가 계산은 하지 않는다
       var gapMs = slots[b].disp - slots[a].disp;
       if (ANCHORS.length && gapMs >= ANCH_MIN_GAP) {
-        if (!st.af || st.aw !== nnW || st.ah !== nnH) {
+        // 추가 시점은 따로 둔 작은 신경망(ANCH_W)으로: GPU 부담을 줄여 시점을 더 촘촘하게
+        var AN = anchorNet(), aw = AN.size[0], ah = AN.size[1];
+        if (!st.af || st.aw !== aw || st.ah !== ah || st.af.length !== ANCHORS.length) {
           freeAnchors(st); st.af = []; st.am = [];
-          for (q = 0; q < ANCHORS.length; q++) { st.af.push(newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR)); st.am.push(newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR)); }
-          st.aw = nnW; st.ah = nnH;
+          for (q = 0; q < ANCHORS.length; q++) { st.af.push(newTex(1, gl.RGBA16F, aw, ah, gl.LINEAR)); st.am.push(newTex(1, gl.RGBA16F, aw, ah, gl.LINEAR)); }
+          st.aw = aw; st.ah = ah;
         }
-        for (q = 0; q < ANCHORS.length; q++)
-          jobs.push({ set: setIdx, st: st, extra: q, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, ANCHORS[q], st.af[q], st.am[q]), t0: 0 });
+        for (q = 0; q < Math.min(anchLevel, ANCHORS.length); q++) // 설정 순서가 우선순위
+          jobs.push({ set: setIdx, st: st, extra: q, net: AN, job: AN.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, ANCHORS[q], st.af[q], st.am[q]), t0: 0 });
       }
     } catch (e) { netFail(e); }
+  }
+  /** 추가 시점용 신경망: ANCH_W가 기본보다 작으면 따로 하나 더 만든다(가중치는 같음) */
+  function anchorNet() {
+    if (!(ANCH_W > 0) || ANCH_W >= allocNnW) return net;
+    var ns = FBRife.fitSize(ANCH_W, capW, capH);
+    if (!netA) { var W = netWeights(); netA = FBRife.loadNet(gl, W.meta, W.w); netA.mode = net.mode; }
+    if (!netA.size || netA.size[0] !== ns[0] || netA.size[1] !== ns[1]) {
+      // 크기가 바뀌면 계산 중이던 추가 작업은 버림(작은 신경망 안의 중간 결과가 무효)
+      for (var q = jobs.length - 1; q >= 0; q--) if (jobs[q].net === netA) jobs.splice(q, 1);
+      netA.setSize(ns[0], ns[1]);
+    }
+    return netA;
   }
   function freeAnchors(st) {
     if (!st.af) return;
@@ -866,6 +900,7 @@
     nnW = ns[0]; nnH = ns[1];
     jobs = [];
     for (var s2 = 0; s2 < sets.length; s2++) sets[s2].ad = [];
+    for (s2 = 0; s2 < pairs.length; s2++) pairs[s2].pts = null; // 고정해 둔 계산 결과(텍스처)가 바뀔 수 있음
     try { net.setSize(nnW, nnH); } catch (e) { netFail(e); return; }
     // 아직 계산이 안 끝난 구간은 새 크기로 다시 계산
     for (var i = 0; i < pairs.length; i++) {
@@ -1109,14 +1144,28 @@
       if (!p.counted) { p.counted = true; D.ok++; }
       gl.useProgram(P.nn);
       t = Math.max(0, Math.min(1, t));
-      // 가장 가까운 계산 시점(기본 0.5 또는 따로 계산해 둔 시점)을 고른다
-      var tk = 0.5, fl = st.nflow, mk = st.nmask, nw = st.nw, nh = st.nh, pure = 0;
-      if (st.ad && st.af) for (var ai = 0; ai < ANCHORS.length; ai++)
-        if (st.ad[ai] && Math.abs(ANCHORS[ai] - t) < Math.abs(tk - t)) { tk = ANCHORS[ai]; fl = st.af[ai]; mk = st.am[ai]; nw = st.aw; nh = st.ah; pure = 1; }
-      bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, fl); bind(3, mk);
+      // 계산 시점들(0.5 + 미리 끝난 추가 시점). 구간을 처음 그릴 때 정해 두고 그 구간 동안은 바꾸지 않음(중간에 바뀌면 튐)
+      if (!p.pts) {
+        p.pts = [{ tk: 0.5, fl: st.nflow, mk: st.nmask, nw: st.nw, nh: st.nh }];
+        if (st.ad && st.af) for (var ai = 0; ai < ANCHORS.length; ai++)
+          if (st.ad[ai]) p.pts.push({ tk: ANCHORS[ai], fl: st.af[ai], mk: st.am[ai], nw: st.aw, nh: st.ah });
+        p.pts.sort(function (x, y) { return x.tk - y.tk; });
+      }
+      var P1 = p.pts[0], P2 = null, w = 0, pure = p.pts.length > 1 ? 1 : 0;
+      for (var pi = 0; pi < p.pts.length; pi++) if (p.pts[pi].tk <= t) P1 = p.pts[pi];
+      for (pi = 0; pi < p.pts.length; pi++) if (p.pts[pi].tk > t) { P2 = p.pts[pi]; break; }
+      if (P1.tk > t) { P2 = null; } // 첫 시점보다 앞: 첫 시점 하나로
+      else if (P2) w = (t - P1.tk) / (P2.tk - P1.tk);
+      bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, P1.fl); bind(3, P1.mk);
+      bind(4, P2 ? P2.fl : P1.fl); bind(5, P2 ? P2.mk : P1.mk);
       gl.uniform1i(U(P.nn, 'FA'), 0); gl.uniform1i(U(P.nn, 'FB'), 1); gl.uniform1i(U(P.nn, 'NF'), 2); gl.uniform1i(U(P.nn, 'NM'), 3);
+      gl.uniform1i(U(P.nn, 'NF2'), 4); gl.uniform1i(U(P.nn, 'NM2'), 5);
       gl.uniform1f(U(P.nn, 't'), t);
+      var tk = P1.tk;
       gl.uniform1f(U(P.nn, 'sa'), pure ? t / tk : 2 * t); gl.uniform1f(U(P.nn, 'sb'), pure ? (1 - t) / (1 - tk) : 2 * (1 - t));
+      gl.uniform1f(U(P.nn, 'w2'), P2 ? w : 0);
+      if (P2) { gl.uniform1f(U(P.nn, 'sa2'), t / P2.tk); gl.uniform1f(U(P.nn, 'sb2'), (1 - t) / (1 - P2.tk)); gl.uniform2f(U(P.nn, 'nsize2'), P2.nw, P2.nh); }
+      var nw = P1.nw, nh = P1.nh;
       gl.uniform1f(U(P.nn, 'pure'), pure);
       gl.uniform1f(U(P.nn, 'still'), NN_STILL); gl.uniform1f(U(P.nn, 'snap'), NN_SNAP); gl.uniform1f(U(P.nn, 'subp'), NN_SUB);
       gl.uniform2f(U(P.nn, 'nsize'), nw, nh);
@@ -1153,6 +1202,14 @@
     var playingAnim = !video.paused && pairs.length > 0;
     // 신경망: 제때 못 끝나면 먼저 미리 계산 여유를 늘리고, 상한에 닿았는데도 못 끝나면 품질을 낮춘다
     var nnBusy = false;
+    // 추가 시점 수 자동 조절: 기본 작업이 늦거나 건너뛰어지면 추가 시점부터 줄이고(화질 단계는 그대로), 3초 여유가 있으면 하나씩 늘림
+    if (net && ANCHORS.length) {
+      var bad = nnMissSec > 0 || D.skip > lastSkip;
+      lastSkip = D.skip;
+      if (bad && anchLevel > 0) { anchLevel = Math.max(0, anchLevel - 2); anchGood = 0; nnMissSec = 0; }
+      else if (!bad) { if (++anchGood >= 3 && anchLevel < ANCHORS.length) { anchLevel++; anchGood = 0; } }
+      else anchGood = 0;
+    }
     if (net) {
       var capNow = audioOn() ? 0 : 300; // 소리 맞춤이면 지연은 고정(lookCap)이라 여유를 더 늘릴 수 없음
       if (nnMissSec > 1) { if (nnBoost < capNow) nnBoost = Math.min(capNow, nnBoost + 60); else nnBusy = true; }
@@ -1745,7 +1802,7 @@
       var g = D.gaps.slice().sort(function (a, b) { return a - b; }), n = g.length;
       var r = { pairs: D.pairs, ok: D.ok, miss: D.miss, skip: D.skip, noset: D.noset, late: D.late, cut: D.cut, jobs: jobs.length,
         gapMed: n ? g[n >> 1] : 0, gap95: n ? g[Math.floor(n * 0.95)] : 0, gapMax: n ? g[n - 1] : 0,
-        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', anch: D.anch || 0, preempt: D.preempt || 0, cap: batchCap, slow: D.slow || 0, pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
+        level: activePreset(), nn: net ? nnW + 'x' + nnH : 'off', anch: D.anch || 0, alv: anchLevel, preempt: D.preempt || 0, cap: batchCap, slow: D.slow || 0, pairMs: Math.round(nnMs), latency: Math.round(latency), raf: rafPerSec };
       D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
       return r;
     },
