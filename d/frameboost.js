@@ -77,7 +77,7 @@
   var dirty = true, lastDraw = 0, lastVfc = 0, lastTime = -1, blackCount = 0;
   // 통계
   var srcCount = 0, outCount = 0, interpCount = 0, rafCount = 0, cutTotal = 0, statT0 = 0;
-  var minFrameMs = 1e9, lastRaf = 0, slowSecs = 0, fastSecs = 0, coolDown = 0, rafPerSec = 0, slowHint = false;
+  var pausedUntil = 0, minFrameMs = 1e9, lastRaf = 0, slowSecs = 0, fastSecs = 0, coolDown = 0, rafPerSec = 0, slowHint = false;
 
   function bridge() { return window.FBAndroid; }
   /** 기기 화면이 실제로 도는 주사율(앱이 알려줌): 시스템이 60Hz로 묶는지 구분용 */
@@ -1047,6 +1047,7 @@
     rafCount++;
     if (lastRaf) { var dtf = ts - lastRaf; if (dtf > 2 && dtf < minFrameMs) minFrameMs = dtf; }
     lastDt = lastRaf ? ts - lastRaf : 0;
+    if (lastDt > 250) pausedUntil = ts + 3000; // 창이 가려지거나 화면 설정이 바뀌어 잠깐 멈춤: GPU 탓이 아니므로 화질 판단에서 뺌
     if (lastDt > 0 && lastDt < 200) { dts.push(lastDt); if (dts.length > 60) dts.shift(); }
     lastRaf = ts;
 
@@ -1156,7 +1157,8 @@
       nnMissSec = 0;
     }
     updateAudioDelay();
-    if (playingAnim && (rafPerSec < hz * 0.7 || nnBusy)) slowSecs++; else slowSecs = 0;
+    if (performance.now() < pausedUntil) { slowSecs = 0; fastSecs = 0; nnMissSec = 0; }
+    else if (playingAnim && (rafPerSec < hz * 0.7 || nnBusy)) slowSecs++; else slowSecs = 0;
     if (playingAnim && rafPerSec >= hz * 0.92 && !(net && (nnBoost > 120 || nnMiss > 0))) fastSecs++; else fastSecs = 0;
     nnMiss = 0;
     if (coolDown > 0) coolDown--;
