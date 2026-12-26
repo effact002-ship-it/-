@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var BASE_MS = 0, KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var netA = null, ANCH_W = 0, BASE_MS = 0, KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -115,6 +115,7 @@
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
     KEEP_ORIG = getPref('orig') !== '0';
+    ANCH_W = parseInt(getPref('anchw'), 10) || 0; // 추가 시점용 신경망 가로 크기(0이면 기본 신경망 사용)
     BASE_MS = parseFloat(getPref('base')) || 0; // 원본 프레임 간격(ms) 맞춤, 0이면 끔(휴대폰: 영상 시각이 정확해서 필요 없음)
     NN_SUB = parseFloat(getPref('subp')) || 0; // 자막 보호 영역(화면 아래에서부터 비율, 0이면 끔)
     NN_INFLIGHT = Math.max(1, Math.min(3, parseInt(getPref('inflight'), 10) || 1));
@@ -445,6 +446,7 @@
     P.bad = prog(FS_BAD);
     P.blit = prog(FS_BLIT);
     P.nn = prog(FS_NN);
+    if (netA) { try { netA.free(); } catch (e) {} } netA = null;
     net = null; nnW = nnH = 0; nnMs = 0; nnFence = null; jobs = []; nnBoost = 0; batchFences = []; batchCap = 8; batchSlow = false;
     if (engineMode === 'nn') initNet();
     P.splat = prog(FS_SPLAT, VS_SPLAT);
@@ -852,7 +854,7 @@
       var at = jobs.length;
       // 추가 시점 작업이 계산 중이면 중단하고 처음부터 다시 하게 한다(기본 작업이 늦지 않게).
       // 신경망 안 중간 결과는 버리고, 그림 칸도 다시 읽게 한다(읽던 중 끊겼을 수 있음)
-      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; net.key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
+      if (jobs.length && jobs[0].extra >= 0 && jobs[0].job.i > 0 && jobs[0].job.i < jobs[0].job.steps.length * 0.6) { jobs[0].job.i = 0; (jobs[0].net || net).key = [null, null]; D.preempt = (D.preempt || 0) + 1; }
       // 계산 중인 작업(맨 앞, 중단하지 않은 것)은 끊지 않고 그 뒤에
       for (q = jobs.length && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
       jobs.splice(at, 0, main);
@@ -860,15 +862,29 @@
       // 그림 간격이 짧으면(초당 그림이 많은 장면) 한 번 계산으로 충분하고 GPU도 모자라므로 추가 계산은 하지 않는다
       var gapMs = slots[b].disp - slots[a].disp;
       if (ANCHORS.length && gapMs >= ANCH_MIN_GAP) {
-        if (!st.af || st.aw !== nnW || st.ah !== nnH) {
+        // 추가 시점은 따로 둔 작은 신경망(ANCH_W)으로: GPU 부담을 줄여 시점을 더 촘촘하게
+        var AN = anchorNet(), aw = AN.size[0], ah = AN.size[1];
+        if (!st.af || st.aw !== aw || st.ah !== ah || st.af.length !== ANCHORS.length) {
           freeAnchors(st); st.af = []; st.am = [];
-          for (q = 0; q < ANCHORS.length; q++) { st.af.push(newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR)); st.am.push(newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR)); }
-          st.aw = nnW; st.ah = nnH;
+          for (q = 0; q < ANCHORS.length; q++) { st.af.push(newTex(1, gl.RGBA16F, aw, ah, gl.LINEAR)); st.am.push(newTex(1, gl.RGBA16F, aw, ah, gl.LINEAR)); }
+          st.aw = aw; st.ah = ah;
         }
         for (q = 0; q < ANCHORS.length; q++)
-          jobs.push({ set: setIdx, st: st, extra: q, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, ANCHORS[q], st.af[q], st.am[q]), t0: 0 });
+          jobs.push({ set: setIdx, st: st, extra: q, net: AN, job: AN.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, ANCHORS[q], st.af[q], st.am[q]), t0: 0 });
       }
     } catch (e) { netFail(e); }
+  }
+  /** 추가 시점용 신경망: ANCH_W가 기본보다 작으면 따로 하나 더 만든다(가중치는 같음) */
+  function anchorNet() {
+    if (!(ANCH_W > 0) || ANCH_W >= allocNnW) return net;
+    var ns = FBRife.fitSize(ANCH_W, capW, capH);
+    if (!netA) { var W = netWeights(); netA = FBRife.loadNet(gl, W.meta, W.w); netA.mode = net.mode; }
+    if (!netA.size || netA.size[0] !== ns[0] || netA.size[1] !== ns[1]) {
+      // 크기가 바뀌면 계산 중이던 추가 작업은 버림(작은 신경망 안의 중간 결과가 무효)
+      for (var q = jobs.length - 1; q >= 0; q--) if (jobs[q].net === netA) jobs.splice(q, 1);
+      netA.setSize(ns[0], ns[1]);
+    }
+    return netA;
   }
   function freeAnchors(st) {
     if (!st.af) return;
