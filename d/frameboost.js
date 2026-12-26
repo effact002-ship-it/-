@@ -64,7 +64,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -109,6 +109,8 @@
     lookCap = parseInt(getPref('look'), 10) || 500; if (LOOK_CAPS.indexOf(lookCap) < 0) lookCap = 500;
     audioSync = getPref('async') !== '0';
     smallVideo = getPref('smallv') !== '0';
+    // 추가 계산 시점(예: '0.25,0.75'). 비워 두면 쌍마다 신경망 1회(휴대폰 기본)
+    ANCHORS = (getPref('anch') || '').split(',').map(parseFloat).filter(function (x) { return x > 0.02 && x < 0.98 && Math.abs(x - 0.5) > 0.02; });
   }
 
   // ---------------------------------------------------------------- 셰이더
@@ -330,13 +332,13 @@
   var FS_NN = '#version 300 es\n' +
     'precision highp float;\n' +
     'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D NF; uniform sampler2D NM;\n' +
-    'uniform float t; uniform vec2 nsize;\n' +
+    'uniform float t; uniform vec2 nsize; uniform float sa; uniform float sb; uniform float pure;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
     '  vec4 f = texture(NF, uv); float m = 1.0 / (1.0 + exp(-texture(NM, uv).r));\n' +
-    '  vec3 a = texture(FA, uv + 2.0 * t * f.xy / nsize).rgb;\n' +
-    '  vec3 b = texture(FB, uv + 2.0 * (1.0 - t) * f.zw / nsize).rgb;\n' +
-    '  float wa = (1.0 - t) * m, wb = t * (1.0 - m);\n' +
+    '  vec3 a = texture(FA, uv + sa * f.xy / nsize).rgb;\n' +
+    '  vec3 b = texture(FB, uv + sb * f.zw / nsize).rgb;\n' +
+    '  float wa = mix((1.0 - t) * m, m, pure), wb = mix(t * (1.0 - m), 1.0 - m, pure);\n' +
     '  o = vec4((a * wa + b * wb) / max(wa + wb, 1e-6), 1.0);\n' +
     '}\n';
 
@@ -425,6 +427,7 @@
         gl.deleteTexture(st.bad); gl.deleteFramebuffer(st.badFbo); gl.deleteTexture(st.proj);
       }
       if (st.nflow) { gl.deleteTexture(st.nflow); gl.deleteTexture(st.nmask); }
+      freeAnchors(st);
       for (var k = 0; k < st.projFbo.length; k++) gl.deleteFramebuffer(st.projFbo[k]);
     }
     gl.deleteRenderbuffer(projDepth);
@@ -774,7 +777,7 @@
     // 처리 능력 = 프레임당 단계 수(batchCap) x 초당 프레임
     if (deadline && rafPerSec > 0 && jobs.length) {
       var remain = 0;
-      for (var q = 0; q < jobs.length; q++) remain += jobs[q].job.steps.length - jobs[q].job.i;
+      for (var q = 0; q < jobs.length; q++) if (jobs[q].extra < 0) remain += jobs[q].job.steps.length - jobs[q].job.i;
       var cap = batchCap * rafPerSec / 1000, need = remain + 62;
       if (need > cap * (deadline - performance.now()) * 0.9) { D.skip++; return; }
     }
@@ -785,9 +788,30 @@
       st.nw = nnW; st.nh = nnH;
     }
     for (var q = jobs.length - 1; q >= 0; q--) if (jobs[q].set === setIdx) jobs.splice(q, 1);
+    st.ad = [];
     try {
-      jobs.push({ set: setIdx, st: st, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, 0.5, st.nflow, st.nmask), t0: 0 });
+      // 기본 작업(t=0.5)은 추가 시점 작업보다 앞에 둔다: 추가 작업은 남는 힘으로만
+      var main = { set: setIdx, st: st, extra: -1, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, 0.5, st.nflow, st.nmask), t0: 0 };
+      var at = jobs.length;
+      // 이미 계산 중인 작업(맨 앞)은 끊지 않는다: 중간 결과가 신경망 안에 남아 있음
+      for (q = jobs.length && jobs[0].job.i > 0 ? 1 : 0; q < jobs.length; q++) if (jobs[q].extra >= 0) { at = q; break; }
+      jobs.splice(at, 0, main);
+      // 추가 시점(PC 등 여유 있는 GPU): 그 시점에서 신경망을 따로 돌려 비례 추정보다 정확하게
+      if (ANCHORS.length) {
+        if (!st.af || st.aw !== nnW || st.ah !== nnH) {
+          freeAnchors(st); st.af = []; st.am = [];
+          for (q = 0; q < ANCHORS.length; q++) { st.af.push(newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR)); st.am.push(newTex(1, gl.RGBA16F, nnW, nnH, gl.LINEAR)); }
+          st.aw = nnW; st.ah = nnH;
+        }
+        for (q = 0; q < ANCHORS.length; q++)
+          jobs.push({ set: setIdx, st: st, extra: q, job: net.job(slots[a].tex, slots[a].serial, slots[b].tex, slots[b].serial, ANCHORS[q], st.af[q], st.am[q]), t0: 0 });
+      }
     } catch (e) { netFail(e); }
+  }
+  function freeAnchors(st) {
+    if (!st.af) return;
+    for (var i = 0; i < st.af.length; i++) { gl.deleteTexture(st.af[i]); gl.deleteTexture(st.am[i]); }
+    st.af = null; st.am = null; st.ad = [];
   }
 
   /** 프레임마다: 마감(해당 구간이 화면에 나올 시각)까지 남은 프레임 수에 맞춰 단계를 나눠 실행 */
@@ -797,6 +821,7 @@
     var ns = FBRife.fitSize(allocNnW, capW, capH);
     nnW = ns[0]; nnH = ns[1];
     jobs = [];
+    for (var s2 = 0; s2 < sets.length; s2++) sets[s2].ad = [];
     try { net.setSize(nnW, nnH); } catch (e) { netFail(e); return; }
     // 아직 계산이 안 끝난 구간은 새 크기로 다시 계산
     for (var i = 0; i < pairs.length; i++) {
@@ -813,6 +838,7 @@
     var remain = 0;
     for (k = 0; k < jobs.length; k++) {
       var J = jobs[k], pr = pairOfSet(J.set);
+      if (J.extra >= 0) continue;
       remain += J.job.steps.length - J.job.i;
       var frames = pr ? Math.max(1, (pr.start - now) / frameMs - 1) : 1;
       budget = Math.max(budget, Math.ceil(remain / frames));
@@ -828,7 +854,7 @@
       if (!batchSlow) batchCap = Math.min(80, batchCap + 1);
       batchSlow = false;
     }
-    budget = Math.max(1, Math.min(budget, batchCap));
+    budget = ANCHORS.length ? batchCap : Math.max(1, Math.min(budget, batchCap));
     try {
       while (budget > 0 && jobs.length) {
         var j = jobs[0];
@@ -837,10 +863,13 @@
         budget--;
         if (j.job.done()) {
           jobs.shift();
-          j.st.nn = true;
-          nnDone++;
-          var ms = performance.now() - j.t0;
-          nnMs = nnMs ? nnMs * 0.8 + ms * 0.2 : ms;
+          if (j.extra >= 0) { j.st.ad[j.extra] = true; D.anch = (D.anch || 0) + 1; }
+          else {
+            j.st.nn = true;
+            nnDone++;
+            var ms = performance.now() - j.t0;
+            nnMs = nnMs ? nnMs * 0.8 + ms * 0.2 : ms;
+          }
           while (jobs.length && !pairUsesSet(jobs[0].set)) jobs.shift();
         }
       }
@@ -1029,10 +1058,17 @@
     if (st.nn) {
       if (!p.counted) { p.counted = true; D.ok++; }
       gl.useProgram(P.nn);
-      bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, st.nflow); bind(3, st.nmask);
+      t = Math.max(0, Math.min(1, t));
+      // 가장 가까운 계산 시점(기본 0.5 또는 따로 계산해 둔 시점)을 고른다
+      var tk = 0.5, fl = st.nflow, mk = st.nmask, nw = st.nw, nh = st.nh, pure = 0;
+      if (st.ad && st.af) for (var ai = 0; ai < ANCHORS.length; ai++)
+        if (st.ad[ai] && Math.abs(ANCHORS[ai] - t) < Math.abs(tk - t)) { tk = ANCHORS[ai]; fl = st.af[ai]; mk = st.am[ai]; nw = st.aw; nh = st.ah; pure = 1; }
+      bind(0, slots[p.a].tex); bind(1, slots[p.b].tex); bind(2, fl); bind(3, mk);
       gl.uniform1i(U(P.nn, 'FA'), 0); gl.uniform1i(U(P.nn, 'FB'), 1); gl.uniform1i(U(P.nn, 'NF'), 2); gl.uniform1i(U(P.nn, 'NM'), 3);
-      gl.uniform1f(U(P.nn, 't'), Math.max(0, Math.min(1, t)));
-      gl.uniform2f(U(P.nn, 'nsize'), st.nw, st.nh);
+      gl.uniform1f(U(P.nn, 't'), t);
+      gl.uniform1f(U(P.nn, 'sa'), pure ? t / tk : 2 * t); gl.uniform1f(U(P.nn, 'sb'), pure ? (1 - t) / (1 - tk) : 2 * (1 - t));
+      gl.uniform1f(U(P.nn, 'pure'), pure);
+      gl.uniform2f(U(P.nn, 'nsize'), nw, nh);
       draw();
       return;
     }
