@@ -107,7 +107,7 @@ const FULLSCREEN_JS = `(() => {
   const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
     headless: false, executablePath: CHROME, viewport: null,
     ignoreDefaultArgs: process.env.FB_AUTO ? ['--mute-audio', '--hide-scrollbars'] : ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
-    args: (ANY ? [] : ['--auto-select-desktop-capture-source=' + TAG]).concat(['--kiosk']).concat(process.env.FB_FAKEUI ? ['--use-fake-ui-for-media-stream'] : []).concat([ '--no-first-run',
+    args: (ANY ? (process.env.FB_PICK ? ['--auto-select-desktop-capture-source=' + process.env.FB_PICK] : []) : ['--auto-select-desktop-capture-source=' + TAG]).concat(['--kiosk']).concat(process.env.FB_FAKEUI ? ['--use-fake-ui-for-media-stream'] : []).concat([ '--no-first-run',
       '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'])
   });
   const v = ctx.pages()[0] || await ctx.newPage();
@@ -122,7 +122,8 @@ const FULLSCREEN_JS = `(() => {
   await v.exposeFunction('__fbQuit', () => finish('Esc'));
   ctx.on('close', () => finish('창 닫힘'));
   await v.goto('http://localhost:' + PORT + '/');
-  await v.evaluate((g) => { try { localStorage.setItem('fbpc_pdb', g ? '1' : '0'); } catch (e) {} }, !!process.env.FB_GRAB); // 화면 저장 검수 때만 캔버스 내용 유지
+  if (ANY) await v.evaluate(() => { window.__FBANY = true; });
+  await v.evaluate((g) => { try { localStorage.setItem('fbpc_pdb', g ? '1' : '0'); localStorage.setItem('fbpca_pdb', g ? '1' : '0'); } catch (e) {} }, !!process.env.FB_GRAB); // 화면 저장 검수 때만 캔버스 내용 유지
   await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
   await v.evaluate(() => {
     const el = document.createElement('div');
