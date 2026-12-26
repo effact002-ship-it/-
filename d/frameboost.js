@@ -695,6 +695,21 @@
     }
   }
 
+  /** 원본 프레임 간격 자동 추정(BASE_MS<0): 최근 그림 간격들이 24/25/30/60fps 중 어느 간격의 배수에 가장 잘 맞는지 */
+  var baseGaps = [], baseCur = 0, baseN = 0;
+  function autoBase(g) {
+    if (g > 5 && g < 400) { baseGaps.push(g); if (baseGaps.length > 60) baseGaps.shift(); }
+    if (++baseN % 15 !== 0 || baseGaps.length < 20) return baseCur;
+    var C = [41.708, 40, 33.367, 16.683], best = 0, bestE = 1e9;
+    for (var c = 0; c < C.length; c++) {
+      var e = 0;
+      for (var i = 0; i < baseGaps.length; i++) { var k = Math.max(1, Math.round(baseGaps[i] / C[c])); e += Math.abs(baseGaps[i] - k * C[c]) / C[c]; }
+      e /= baseGaps.length;
+      if (e < bestE - 0.01) { bestE = e; best = C[c]; }
+    }
+    baseCur = bestE < 0.12 ? best : 0; // 잘 안 맞으면(가변 프레임 등) 보정 안 함
+    return baseCur;
+  }
   function onDistinct(b) {
     srcCount++;
     dirty = true;
@@ -705,10 +720,11 @@
     // 캡처 시각 흔들림 보정(PC 창 캡처는 그림이 도착하는 시각이 ±10ms 흔들려 움직임 속도가 들쭉날쭉 -> 끊겨 보임).
     // 원본 프레임 간격(BASE_MS, 24fps)의 배수에 가까우면 그 배수로 맞추고, 실제 시각과 너무 벌어지면 다시 실제 시각으로
     B.vdisp = B.disp;
-    if (BASE_MS > 0) {
-      var av = A.vdisp || A.disp, gap = B.disp - av, k = Math.round(gap / BASE_MS);
-      if (k >= 1 && Math.abs(gap - k * BASE_MS) < BASE_MS * 0.35) {
-        var v = av + k * BASE_MS;
+    var base = BASE_MS < 0 ? autoBase(B.disp - A.disp) : BASE_MS;
+    if (base > 0) {
+      var BASE = base, av = A.vdisp || A.disp, gap = B.disp - av, k = Math.round(gap / BASE);
+      if (k >= 1 && Math.abs(gap - k * BASE) < BASE * 0.35) {
+        var v = av + k * BASE;
         if (Math.abs(v - B.disp) < 25) B.vdisp = v;
       }
     }
