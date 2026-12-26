@@ -84,7 +84,11 @@
   라프텔 크롬에 --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling 필요(바로가기에 추가함, 원본 백업 C:\Users\1\fbbench\shortcut_backup.lnk).
   시험할 때 --start-fullscreen은 1920x1023이라 덜 덮여서 문제가 안 드러남 -> KIOSK=1 node captest.js 로 확인.
 - 함정: 그림 바뀜을 썸네일 평균 차이로만 보면 입/눈만 움직이는 장면을 같은 그림으로 처리해 멈춰 보임 -> 크게 바뀐 칸 수(LOCAL_DIFF/LOCAL_CELLS)도 봄. 실제 영상 잡음 확인은 pc/probe.js.
-- PC 기본: anch=0.25,0.75(쌍마다 0.5 + 두 시점 추가 계산, 남는 힘으로만; 기본 작업이 오면 추가 작업은 중단 후 재시작), autolv=high(960).
+- PC 기본: autolv=high(960) 고정 시작, look=300, anch는 끔(시험대 점수는 0.3dB 좋지만 실제 라프텔에서 GPU가 밀려 화질이 min까지 떨어짐. 코드는 남겨 둠: pref anch).
+- 자동 실행(pc/launch.js): 라프텔 크롬 원격 조작 포트 9333(사용자 허락)으로 재생 화면 찾기/전체화면, 보간 화면은 playwright-core로 kiosk + --auto-select-desktop-capture-source.
+  함정: 한글 제목('라프텔')으로 자동 선택이 안 될 때가 있음 -> 탭 제목에 'FBSRC'를 잠깐 붙여서 고름.
+- 함정: 엔진 gapMax는 그림 유지(정지 장면) 동안 그리지 않은 시간도 셈 -> 실제 멈칫은 rAF 간격(launch.log '큰간격')과 late/miss로 판단.
+- 실측(2080 SUPER, 라프텔): 960 고정, miss 0, late 0, 화면 갱신 144/144.
   1080p 시험 장면(SCALE=2 python gen.py -> scenes_hd): 960 36.60 / 1440 36.72 / 1920 36.80 / 960+3시점 36.88. 큰 모델(4.22/4.25/4.26)은 애니에서 더 낮음.
 - 캡처에 마우스 커서가 같이 찍힘(크롬 창 캡처는 cursor:'never' 무시). 지연 약 0.3초, 소리는 라프텔에서 바로 나옴.
 
