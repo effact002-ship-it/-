@@ -27,6 +27,7 @@
   // ---------------------------------------------------------------- 설정값
 
   var MAX_INTERVAL = 260;   // ms. 그림 간격이 이보다 길면(일시정지, 탐색, 긴 정지 컷) 보간하지 않음
+  var LOCAL_DIFF = 6, LOCAL_CELLS = 2; // 썸네일 한 칸이 이만큼(0~255) 바뀐 칸이 이 개수 이상이면 새 그림
   var DUP = 0.8;            // 썸네일 평균 차이(0~255) 이하면 같은 그림(유지 프레임)
   var THUMB_LEVEL = 3;
   var BLACK_FRAMES = 30;
@@ -639,9 +640,11 @@
       }
 
       if (lastDistinct >= 0) {
-        var r = slots[lastDistinct].thumb, d = 0;
-        for (i = 0; i < n; i++) d += Math.abs(th[i] - r[i]);
-        if (d <= DUP * n) continue; // 같은 그림 유지 프레임
+        // 같은 그림인지: 전체 평균 차이가 작고, 눈에 띄게 바뀐 칸도 없어야 같은 그림.
+        // (입이나 눈만 움직이는 장면은 평균 차이가 거의 0이라 평균만 보면 새 그림을 놓친다)
+        var r = slots[lastDistinct].thumb, d = 0, loc = 0, e;
+        for (i = 0; i < n; i++) { e = Math.abs(th[i] - r[i]); d += e; if (e > LOCAL_DIFF) loc++; }
+        if (d <= DUP * n && loc < LOCAL_CELLS) continue; // 같은 그림 유지 프레임
       }
       onDistinct(s);
     }
