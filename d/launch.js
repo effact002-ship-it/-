@@ -92,6 +92,41 @@ const FULLSCREEN_JS = `(() => {
   ctx.on('close', () => finish('창 닫힘'));
   await v.goto('http://localhost:' + PORT + '/');
   await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
+  // 키보드/마우스를 라프텔로 넘김(보간 화면에서도 원래 창처럼 앞뒤 넘기기, 일시정지, 음량, 클릭)
+  const lafSize = await cdp.send('Runtime.evaluate', { expression: '[innerWidth, innerHeight]', returnByValue: true }).then(r => r.result.value).catch(() => [1920, 1080]);
+  let busyMove = false;
+  await v.exposeFunction('__fbInput', async (ev) => {
+    try {
+      if (ev.k) {
+        const p = { type: ev.k, key: ev.key, code: ev.code, windowsVirtualKeyCode: ev.kc, nativeVirtualKeyCode: ev.kc, modifiers: ev.mod };
+        if (ev.k === 'keyDown' && ev.key.length === 1) p.text = ev.key;
+        await cdp.send('Input.dispatchKeyEvent', p);
+      } else {
+        if (ev.m === 'mouseMoved') { if (busyMove) return; busyMove = true; }
+        const x = ev.x * lafSize[0] / ev.w, y = ev.y * lafSize[1] / ev.h;
+        const p = { type: ev.m, x, y, modifiers: ev.mod, button: ev.m === 'mouseMoved' ? 'none' : 'left', clickCount: ev.m === 'mouseMoved' ? 0 : 1 };
+        if (ev.m === 'mouseWheel') { p.deltaX = ev.dx; p.deltaY = ev.dy; p.button = 'none'; }
+        await cdp.send('Input.dispatchMouseEvent', p);
+        busyMove = false;
+      }
+    } catch (e) { busyMove = false; }
+  });
+  await v.evaluate(() => {
+    window.__FBNOTAP = true;
+    const mod = e => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+    const own = e => { const t = e.target; return !(t === document.documentElement || t === document.body || t.tagName === 'CANVAS' || t.tagName === 'VIDEO'); };
+    const key = (k) => e => {
+      if (e.key === 'Escape' || e.key === 'f' || e.key === 'F' || e.key === 'F11') return; // 끝내기/전체화면은 보간 화면 것
+      e.preventDefault(); window.__fbInput({ k, key: e.key, code: e.code, kc: e.keyCode, mod: mod(e) });
+    };
+    document.addEventListener('keydown', key('keyDown'), true);
+    document.addEventListener('keyup', key('keyUp'), true);
+    const mouse = (m) => e => { if (own(e)) return; window.__fbInput({ m, x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, mod: mod(e) }); };
+    document.addEventListener('mousemove', mouse('mouseMoved'), true);
+    document.addEventListener('mousedown', e => { if (e.button === 0) mouse('mousePressed')(e); }, true);
+    document.addEventListener('mouseup', e => { if (e.button === 0) mouse('mouseReleased')(e); }, true);
+    document.addEventListener('wheel', e => { if (own(e)) return; window.__fbInput({ m: 'mouseWheel', x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, dx: e.deltaX, dy: e.deltaY, mod: mod(e) }); }, { capture: true, passive: true });
+  });
   await v.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 60000 });
   await tagTitle();
   await v.click('#go');

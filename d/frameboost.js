@@ -351,7 +351,7 @@
     // 모양이 바뀐 곳(두 쪽이 크게 다르고 섞는 비율도 애매한 곳): 반투명 겹침 대신 중간에서 바로 넘어감
     '  float dif = max(max(abs(a.r - b.r), abs(a.g - b.g)), abs(a.b - b.b));\n' +
     '  float unsure = 1.0 - abs(2.0 * m - 1.0);\n' +
-    '  float k = snap * smoothstep(0.06, 0.18, dif) * smoothstep(0.2, 0.6, unsure);\n' +
+    '  float k = snap * smoothstep(0.12, 0.3, dif) * smoothstep(0.35, 0.75, unsure);\n' +
     '  c = mix(c, t < 0.5 ? a : b, k);\n' +
     // 거의 안 움직이는 곳: 미세한 움직임으로 흔들지 않고 원본 두 장을 그 자리에서 섞음(일렁거림 방지)
     '  float mv = max(length(f.xy), length(f.zw));\n' +
@@ -1648,7 +1648,7 @@
 
     loadPrefs();
     canvas = document.createElement('canvas');
-    canvas.addEventListener('click', function () { if (panel) togglePanel(); });
+    canvas.addEventListener('click', function () { if (panel && !window.__FBNOTAP) togglePanel(); }); // PC판은 클릭을 라프텔로 넘기므로 화면 클릭으로 메뉴를 열지 않음
     canvas.addEventListener('webglcontextlost', onContextLost);
     placeCanvas();
     try {
