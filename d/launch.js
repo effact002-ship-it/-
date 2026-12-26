@@ -61,13 +61,18 @@ const FULLSCREEN_JS = `(() => {
   await player.bringToFront().catch(() => {});
   const fsr = await cdp.send('Runtime.evaluate', { expression: FULLSCREEN_JS, userGesture: true, returnByValue: true }).catch(e => ({ result: { value: e.message } }));
   log('라프텔 전체화면: ' + (fsr.result && fsr.result.value));
+  // 창 자동 선택용 표시: 탭 제목 앞에 영문 표시를 잠깐 붙인다(한글 제목 일치가 불안정해서). 캡처가 시작되면 원래대로
+  const TAG = 'FBSRC';
+  const tagTitle = () => cdp.send('Runtime.evaluate', { expression: 'window.__fbT = window.__fbT || document.title; document.title = "' + TAG + ' " + window.__fbT' }).catch(() => {});
+  const untagTitle = () => cdp.send('Runtime.evaluate', { expression: 'if (window.__fbT) { document.title = window.__fbT; window.__fbT = null; }' }).catch(() => {});
+  await tagTitle();
   await sleep(1200);
 
   // 보간 화면
   const ctx = await pw.chromium.launchPersistentContext(path.join(process.env.LOCALAPPDATA || __dirname, 'FrameBoostViewer'), {
     headless: false, executablePath: CHROME, viewport: null,
     ignoreDefaultArgs: process.env.FB_AUTO ? ['--mute-audio', '--hide-scrollbars'] : ['--enable-automation', '--mute-audio', '--hide-scrollbars'],
-    args: ['--auto-select-desktop-capture-source=라프텔', '--kiosk', '--no-first-run',
+    args: ['--auto-select-desktop-capture-source=' + TAG, '--kiosk', '--no-first-run',
       '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows']
   });
   const v = ctx.pages()[0] || await ctx.newPage();
@@ -84,8 +89,11 @@ const FULLSCREEN_JS = `(() => {
   await v.goto('http://localhost:' + PORT + '/');
   await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
   await v.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 60000 });
+  await tagTitle();
   await v.click('#go');
-  log('보간 시작');
+  await v.waitForFunction(() => { const x = document.getElementById('v'); return x && x.videoWidth > 0; }, null, { timeout: 30000 })
+    .then(() => log('보간 시작'), () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
+  await untagTitle();
   // 상태 기록(10초마다): 문제 생겼을 때 launch.log로 확인
   setInterval(async () => {
     const st = await v.evaluate(() => { try { return JSON.stringify(__FB._debug.stats()); } catch (e) { return String(e); } }).catch(() => null);
