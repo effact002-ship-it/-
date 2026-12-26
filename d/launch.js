@@ -195,6 +195,13 @@ const FULLSCREEN_JS = `(() => {
       // 크롬의 "창을 공유합니다" 막대 숨기기
       const hb = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'hidebar.ps1'), '-match', 'localhost:' + PORT], { windowsHide: true });
       hb.stdout.on('data', d => log('공유 막대: ' + String(d).trim()));
+      // 보간 화면을 "클릭이 통과하는 맨 위 창"으로: 마우스/키보드가 아래 영상 창에 그대로 감(Lossless Scaling처럼)
+      // Ctrl+Shift+M: 통과 켜기/끄기(끄면 FrameBoost 메뉴 사용), Ctrl+Shift+Q: 끝내기
+      if (!process.env.FB_NOTHROUGH) {
+        const ov = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'overlay.ps1')], { windowsHide: true });
+        ov.stdout.on('data', d => String(d).split(/\r?\n/).filter(Boolean).forEach(l => { log('보간 창: ' + l); if (l.trim() === 'QUIT') finish('Ctrl+Shift+Q'); }));
+        process.on('exit', () => { try { ov.kill(); } catch (e) {} });
+      }
     }, () => log('캡처가 시작되지 않았어요(창 선택 화면이 떠 있으면 라프텔 창을 골라 주세요)'));
   await untagTitle();
   // 검수용 화면 저장(FB_GRAB=초): 보간 출력을 초당 6장 + 2초마다 연속 12프레임, 같은 순간의 캡처 원본도 함께
