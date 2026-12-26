@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var warmUntil = 0, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -1058,7 +1058,7 @@
     var st = sets[p.set];
     if (net && st.nflow && !st.nn) {
       // 신경망 계산이 제때 못 끝남: 깨지는 기본 엔진 대신 원본 그림
-      if (!p.missed) { p.missed = true; nnMiss++; nnMissSec++; D.miss++; }
+      if (!p.missed) { p.missed = true; D.miss++; if (now > warmUntil) { nnMiss++; nnMissSec++; } }
       blit(t < 0.5 ? p.a : p.b);
       return;
     }
@@ -1654,6 +1654,7 @@
     updateOsd(0);
     togglePanel();
     jobs = []; nnBoost = net ? 100 : 0; nnMiss = nnMissSec = 0;
+    warmUntil = performance.now() + 4000; // 처음 몇 초는 셰이더 준비 등으로 늦을 수 있어 화질 판단에서 뺀다
     setupAudio();
   };
 
