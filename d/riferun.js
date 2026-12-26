@@ -35,7 +35,7 @@ const srv = http.createServer((q, r) => {
     gl.attachShader(pr, sh(gl.VERTEX_SHADER, '#version 300 es\nvoid main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }'));
     gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, `#version 300 es
 precision highp float;
-uniform sampler2D A; uniform sampler2D B; uniform sampler2D FL; uniform sampler2D MK; uniform float t; uniform vec2 outSize; uniform vec2 netSize; uniform float MKS; uniform float sa; uniform float sb; uniform float pure;
+uniform sampler2D A; uniform sampler2D B; uniform sampler2D FL; uniform sampler2D MK; uniform float t; uniform vec2 outSize; uniform vec2 netSize; uniform float MKS; uniform float STILL; uniform float SNAP; uniform float sa; uniform float sb; uniform float pure;
 out vec4 o;
 void main(){
   vec2 uv = vec2(gl_FragCoord.x, outSize.y - gl_FragCoord.y) / outSize;
@@ -43,7 +43,15 @@ void main(){
   vec2 F0 = f.xy / netSize, F1 = f.zw / netSize;
   vec3 a = texture(A, uv + sa * F0).rgb, b = texture(B, uv + sb * F1).rgb;
   float wa = pure > 0.5 ? m : (1.0 - t) * m, wb = pure > 0.5 ? 1.0 - m : t * (1.0 - m);
-  o = vec4((a * wa + b * wb) / max(wa + wb, 1e-6), 1.0);
+  vec3 c = (a * wa + b * wb) / max(wa + wb, 1e-6);
+  float dif = max(max(abs(a.r - b.r), abs(a.g - b.g)), abs(a.b - b.b));
+  float unsure = 1.0 - abs(2.0 * m - 1.0);
+  float k = SNAP * smoothstep(0.12, 0.3, dif) * smoothstep(0.35, 0.75, unsure);
+  c = mix(c, t < 0.5 ? a : b, k);
+  float mv = max(length(f.xy), length(f.zw));
+  float s = 1.0 - smoothstep(STILL * 0.5, STILL, mv);
+  if (s > 0.0) { vec3 a0 = texture(A, uv).rgb, b0 = texture(B, uv).rgb; c = mix(c, mix(a0, b0, t), s); }
+  o = vec4(c, 1.0);
 }`));
     gl.linkProgram(pr);
     window.__pr = pr; window.__net = net; window.__gl = gl;
@@ -54,7 +62,7 @@ void main(){
     const od = path.join(ROOT, 'out', TAG, sc); fs.mkdirSync(od, { recursive: true });
     for (let i = 0; i + 1 < draws.length; i++) {
       const A = draws[i], B = draws[i + 1], step = B - A, ks = KS.length ? [...new Set(KS.map(f => Math.min(step - 1, Math.max(1, Math.round(step * f)))))] : ALLK ? Array.from({ length: step - 1 }, (_, j) => j + 1) : [Math.round(step * 0.25), Math.round(step * 0.5), Math.round(step * 0.75)];
-      const r = await p.evaluate(async ([sc, A, B, step, ks, PERT, ANCH, OW, OH, SCD, MKS]) => {
+      const r = await p.evaluate(async ([sc, A, B, step, ks, PERT, ANCH, OW, OH, SCD, MKS, STILL, SNAP]) => {
         const gl = __gl, net = __net, pr = __pr;
         const load = s => new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = s; });
         const pad = n => String(n).padStart(4, '0');
@@ -83,11 +91,11 @@ void main(){
           gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, OW, OH); gl.useProgram(pr);
           bind(0, ta, 'A'); bind(1, tb, 'B'); bind(2, out.flow, 'FL'); bind(3, out.mask, 'MK');
           gl.uniform1f(U('sa'), pure ? t / tk : 2 * t); gl.uniform1f(U('sb'), pure ? (1 - t) / (1 - tk) : 2 * (1 - t)); gl.uniform1f(U('pure'), pure);
-          gl.uniform1f(U('MKS'), MKS); gl.uniform1f(U('t'), t); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png'));
+          gl.uniform1f(U('MKS'), MKS); gl.uniform1f(U('STILL'), STILL); gl.uniform1f(U('SNAP'), SNAP); gl.uniform1f(U('t'), t); gl.drawArrays(gl.TRIANGLES, 0, 3); imgs.push(gl.canvas.toDataURL('image/png'));
         }
         gl.deleteTexture(ta); gl.deleteTexture(tb);
         return { imgs, ms };
-      }, [sc, A, B, step, ks, !!process.env.PERT, ANCH, OW, OH, SCD, +(process.env.MKS || 1)]);
+      }, [sc, A, B, step, ks, !!process.env.PERT, ANCH, OW, OH, SCD, +(process.env.MKS || 1), +(process.env.STILL || 0), +(process.env.SNAP || 0)]);
       times.push(r.ms);
       ks.forEach((k, j) => fs.writeFileSync(path.join(od, `${A}_${A + k}.png`), Buffer.from(r.imgs[j].split(',')[1], 'base64')));
     }

@@ -65,7 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
-  var warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
+  var NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
   var capW = 0, capH = 0, procDiv = 0, lumaW, lumaH, thumbW, thumbH, maskW, maskH, levels = 1;
@@ -110,6 +110,9 @@
     lookCap = parseInt(getPref('look'), 10) || 500; if (LOOK_CAPS.indexOf(lookCap) < 0) lookCap = 500;
     audioSync = getPref('async') !== '0';
     smallVideo = getPref('smallv') !== '0';
+    // 정지 판정(신경망 해상도 기준 픽셀), 모양 바뀜 처리(0이면 끔)
+    NN_STILL = parseFloat(getPref('still')); if (!(NN_STILL >= 0)) NN_STILL = 0.35;
+    NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     // 추가 계산 시점(예: '0.25,0.75'). 비워 두면 쌍마다 신경망 1회(휴대폰 기본)
     ANCHORS = (getPref('anch') || '').split(',').map(parseFloat).filter(function (x) { return x > 0.02 && x < 0.98 && Math.abs(x - 0.5) > 0.02; });
   }
@@ -334,13 +337,24 @@
     'precision highp float;\n' +
     'uniform sampler2D FA; uniform sampler2D FB; uniform sampler2D NF; uniform sampler2D NM;\n' +
     'uniform float t; uniform vec2 nsize; uniform float sa; uniform float sb; uniform float pure;\n' +
+    'uniform float still; uniform float snap;\n' +
     'in vec2 uv; out vec4 o;\n' +
     'void main(){\n' +
     '  vec4 f = texture(NF, uv); float m = 1.0 / (1.0 + exp(-texture(NM, uv).r));\n' +
     '  vec3 a = texture(FA, uv + sa * f.xy / nsize).rgb;\n' +
     '  vec3 b = texture(FB, uv + sb * f.zw / nsize).rgb;\n' +
     '  float wa = mix((1.0 - t) * m, m, pure), wb = mix(t * (1.0 - m), 1.0 - m, pure);\n' +
-    '  o = vec4((a * wa + b * wb) / max(wa + wb, 1e-6), 1.0);\n' +
+    '  vec3 c = (a * wa + b * wb) / max(wa + wb, 1e-6);\n' +
+    // 모양이 바뀐 곳(두 쪽이 크게 다르고 섞는 비율도 애매한 곳): 반투명 겹침 대신 중간에서 바로 넘어감
+    '  float dif = max(max(abs(a.r - b.r), abs(a.g - b.g)), abs(a.b - b.b));\n' +
+    '  float unsure = 1.0 - abs(2.0 * m - 1.0);\n' +
+    '  float k = snap * smoothstep(0.12, 0.3, dif) * smoothstep(0.35, 0.75, unsure);\n' +
+    '  c = mix(c, t < 0.5 ? a : b, k);\n' +
+    // 거의 안 움직이는 곳: 미세한 움직임으로 흔들지 않고 원본 두 장을 그 자리에서 섞음(일렁거림 방지)
+    '  float mv = max(length(f.xy), length(f.zw));\n' +
+    '  float s = 1.0 - smoothstep(still * 0.5, still, mv);\n' +
+    '  if (s > 0.0) { vec3 a0 = texture(FA, uv).rgb, b0 = texture(FB, uv).rgb; c = mix(c, mix(a0, b0, t), s); }\n' +
+    '  o = vec4(c, 1.0);\n' +
     '}\n';
 
   var FS_BLIT = '#version 300 es\n' +
@@ -1077,6 +1091,7 @@
       gl.uniform1f(U(P.nn, 't'), t);
       gl.uniform1f(U(P.nn, 'sa'), pure ? t / tk : 2 * t); gl.uniform1f(U(P.nn, 'sb'), pure ? (1 - t) / (1 - tk) : 2 * (1 - t));
       gl.uniform1f(U(P.nn, 'pure'), pure);
+      gl.uniform1f(U(P.nn, 'still'), NN_STILL); gl.uniform1f(U(P.nn, 'snap'), NN_SNAP);
       gl.uniform2f(U(P.nn, 'nsize'), nw, nh);
       draw();
       return;
