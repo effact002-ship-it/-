@@ -65,6 +65,7 @@
   function dtMedian() { if (dts.length < 10) return 0; var a = dts.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; }
   // 진단(시뮬레이터/화면 정보): 쌍 수, 신경망 제때 완료, 늦음(원본), 칸 부족, 늦게 도착해 버림, 출력 간격
   var D = { pairs: 0, ok: 0, miss: 0, noset: 0, late: 0, cut: 0, skip: 0, gaps: [] };
+  var PASSTHRU = false, passLast = -1;
   var anchLevel = 0, anchGood = 0, lastSkip = 0, netA = null, ANCH_W = 0, BASE_MS = 0, KEEP_ORIG = true, NN_SUB = 0, NN_ASAP = false, BATCH_DOWN = 0.5, NN_STILL = 0.35, NN_SNAP = 1, warmUntil = 0, ANCH_MIN_GAP = 70, ANCHORS = [], jobs = [], nnBoost = 0, nnMiss = 0, nnMissSec = 0, nnDone = 0, serial = 0, lookCap = 500;
   // 소리 지연(화면이 늦어진 만큼 소리도 늦춰 입 모양을 맞춤)
   var audioSync = true, audioState = '', smallVideo = true;
@@ -556,7 +557,7 @@
   }
 
   function resetTimeline() {
-    pending = []; pairs = []; lastDistinct = -1; dirty = true;
+    pending = []; pairs = []; lastDistinct = -1; passLast = -1; dirty = true;
     for (var i = 0; i < slots.length; i++) {
       if (slots[i].fence) { gl.deleteSync(slots[i].fence); slots[i].fence = null; }
       slots[i].state = 'free';
@@ -1207,8 +1208,16 @@
   }
 
   function render(p, now) {
-    // 보간 끔 + 바로 보여 주기(PC, Lossless Scaling 같은 다른 보간기에 넘길 때): 기다리지 않고 가장 최근 그림을 바로
-    if (!interpOn && PASSTHRU && lastDistinct >= 0) { blit(lastDistinct); return; }
+    // 다른 보간기(Lossless Scaling)에 넘기는 모드: 반복 그림은 걸러 내고 원래 시간 간격(24장 등)에 맞춰
+    // 새 그림일 때만 화면을 갱신한다(같은 그림을 다시 그리지 않아야 LS가 반복 프레임을 받지 않음)
+    var passSlot = -1;
+    if (PASSTHRU) {
+      if (!capW || lastDistinct < 0) return;
+      passSlot = !p ? lastDistinct : (now < p.end ? p.a : p.b);
+      var pk = slots[passSlot].disp; // 자리 번호는 다시 쓰이므로 그림 시각으로 같은 그림인지 판단
+      if (pk === passLast) return;
+      passLast = pk;
+    }
     var W = canvas.width, H = canvas.height;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, W, H);
@@ -1220,6 +1229,7 @@
     if ((va > oa) !== fillMode) { vw = W; vh = Math.round(W / va); } else { vh = H; vw = Math.round(H * va); }
     gl.viewport(Math.floor((W - vw) / 2), Math.floor((H - vh) / 2), vw, vh);
 
+    if (passSlot >= 0) { blit(passSlot); return; }
     if (!p) { blit(lastDistinct); return; }
     if (now < p.start) { blit(p.a); return; }
     if (now >= p.end) { blit(p.b); return; }
