@@ -145,6 +145,8 @@ const FULLSCREEN_JS = `(() => {
   await v.goto('http://localhost:' + PORT + '/');
   if (ANY) await v.evaluate(() => { window.__FBANY = true; });
   await v.evaluate((g) => { try { localStorage.setItem('fbpc_pdb', g ? '1' : '0'); localStorage.setItem('fbpca_pdb', g ? '1' : '0'); } catch (e) {} }, !!process.env.FB_GRAB); // 화면 저장 검수 때만 캔버스 내용 유지
+  // Lossless Scaling 모드(FB_LS=1): 우리 보간은 끄고 원본 프레임을 바로 그려 줌(화질 개선만), 보간은 LS가 이 창에 걸어서
+  await v.evaluate((on) => { try { for (var k of ['fbpc_', 'fbpca_']) { localStorage.setItem(k + 'pass', on ? '1' : '0'); localStorage.setItem(k + 'interp', on ? '0' : '1'); } } catch (e) {} }, !!process.env.FB_LS);
   await v.evaluate(() => document.addEventListener('keydown', e => { if (e.key === 'Escape') window.__fbQuit(); }, true));
   await v.evaluate(() => {
     const el = document.createElement('div');

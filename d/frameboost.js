@@ -115,6 +115,8 @@
     NN_SNAP = getPref('snap') === '0' ? 0 : 1;
     NN_ASAP = getPref('asap') === '1';
     KEEP_ORIG = getPref('orig') !== '0';
+    PASSTHRU = getPref('pass') === '1';
+    if (getPref('interp') === '0') interpOn = false;
     ENH = getPref('enh'); if (ENH_MODES.indexOf(ENH) < 0) ENH = 'off';
     ANCH_MIN_GAP = parseFloat(getPref('anchgap')) || 70; // 이 간격(ms)보다 짧은 그림 쌍은 추가 시점 안 함
     ANCH_W = parseInt(getPref('anchw'), 10) || 0; // 추가 시점용 신경망 가로 크기(0이면 기본 신경망 사용)
@@ -1205,6 +1207,8 @@
   }
 
   function render(p, now) {
+    // 보간 끔 + 바로 보여 주기(PC, Lossless Scaling 같은 다른 보간기에 넘길 때): 기다리지 않고 가장 최근 그림을 바로
+    if (!interpOn && PASSTHRU && lastDistinct >= 0) { blit(lastDistinct); return; }
     var W = canvas.width, H = canvas.height;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, W, H);
